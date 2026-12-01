@@ -536,7 +536,9 @@ FX_DEFAULT = {"USD": 1400.0, "CNY": 195.0}
 
 
 class FxError(Exception):
-    pass
+    def __init__(self, msg, fatal=False):
+        super().__init__(msg)
+        self.fatal = fatal                # 인증키 오류·한도 초과 = 더 조회해도 소용없음
 
 
 def _exim_day(key: str, d: date) -> dict:
@@ -557,9 +559,9 @@ def _exim_day(key: str, d: date) -> dict:
         for x in js or []:
             res = x.get("result")
             if res == 3:
-                raise FxError("수출입은행 인증키가 맞지 않아요")
+                raise FxError("수출입은행 인증키가 맞지 않아요", fatal=True)
             if res == 4:
-                raise FxError("오늘 수출입은행 조회 한도(1,000회)를 다 썼어요")
+                raise FxError("오늘 수출입은행 조회 한도(1,000회)를 다 썼어요", fatal=True)
             cu = str(x.get("cur_unit", "")).strip().upper()
             for k, codes in EXIM_CODES.items():
                 if cu in codes:
@@ -591,26 +593,32 @@ def fetch_fx_history(key: str, today_iso: str, days: int = 366):
         if d.weekday() >= 5 or (k in cache and (d < today or cache[k])):
             continue                     # 주말 건너뜀 · 지난 날짜는 한 번 받으면 끝(공휴일 빈 값 포함) · 오늘은 고시될 때까지 다시
         need.append(d)
-    errs = []
+    errs, failed = [], 0
     if need:
-        try:                             # 첫 건으로 인증키·한도부터 확인
+        rest = need[1:]
+        try:                             # 첫 건으로 인증키·한도부터 확인 (응답 지연은 계속 진행)
             v0 = _exim_day(key, need[0])
             if need[0] < today or v0:
                 cache[need[0].isoformat()] = v0
-            rest = need[1:]
         except FxError as e:
-            errs.append(str(e))
-            rest = []
+            if e.fatal:
+                errs.append(str(e))
+                rest = []
+            else:
+                failed += 1
 
         def job(d):
             try:
                 return d, _exim_day(key, d), None
             except FxError as e:
-                return d, None, str(e)
-        with ThreadPoolExecutor(max_workers=6) as ex:
+                return d, None, e
+        with ThreadPoolExecutor(max_workers=3) as ex:
             for d, v, e in ex.map(job, rest):
-                if e:
-                    errs.append(e)
+                if e is not None:
+                    if e.fatal:
+                        errs.append(str(e))
+                    else:
+                        failed += 1
                 elif d < today or v:
                     cache[d.isoformat()] = v
         try:
@@ -618,14 +626,17 @@ def fetch_fx_history(key: str, today_iso: str, days: int = 366):
                 json.dump(cache, fh)
         except Exception:
             pass
-    recs = [dict(date=date.fromisoformat(k), **v) for k, v in cache.items()
+    if failed:
+        errs.append(f"수출입은행 응답이 늦어 {failed}일치를 아직 못 받았어요. 빈 날은 직전 영업일 값으로 채웠고, "
+                    "몇 시간 뒤 다시 열면 못 받은 날만 자동으로 다시 받아요.")
+    recs = [dict(date=date.fromisoformat(k), asof=pd.Timestamp(k), **v) for k, v in cache.items()
             if v and today - timedelta(days=days) < date.fromisoformat(k) <= today]
     if not recs:
         return pd.DataFrame(columns=["USD", "CNY"]), sorted(set(errs))
     df = pd.DataFrame(recs).set_index("date").sort_index()
     df.index = pd.to_datetime(df.index)
     df = df.reindex(pd.date_range(df.index.min(), pd.Timestamp(today)), method="ffill")   # 주말·공휴일은 직전 영업일 값
-    return df[[c for c in ("USD", "CNY") if c in df.columns]], sorted(set(errs))
+    return df[[c for c in ("USD", "CNY", "asof") if c in df.columns]], sorted(set(errs))
 
 
 @st.cache_data(ttl=3 * 3600, show_spinner="환율 불러오는 중…")
@@ -641,13 +652,13 @@ def fetch_fx_ecb(today_iso: str, days: int = 366):
                              timeout=(6, 30), headers={"User-Agent": "Mozilla/5.0"})
             r.raise_for_status()
             rates = r.json().get("rates", {})
-            recs = [dict(date=pd.Timestamp(d), USD=v["KRW"], CNY=v["KRW"] / v["CNY"])
+            recs = [dict(date=pd.Timestamp(d), asof=pd.Timestamp(d), USD=v["KRW"], CNY=v["KRW"] / v["CNY"])
                     for d, v in rates.items() if v.get("KRW") and v.get("CNY")]
             if not recs:
                 return pd.DataFrame(columns=["USD", "CNY"]), ["유럽중앙은행 환율 데이터가 비어 있어요"]
             df = pd.DataFrame(recs).set_index("date").sort_index()
             df = df.reindex(pd.date_range(df.index.min(), pd.Timestamp(today)), method="ffill")
-            return df[["USD", "CNY"]], []
+            return df[["USD", "CNY", "asof"]], []
         except Exception as e:
             last = e
     return pd.DataFrame(columns=["USD", "CNY"]), [f"유럽중앙은행 환율도 불러오지 못했어요 ({type(last).__name__})"]
@@ -2894,7 +2905,8 @@ def render_fx_tab(ctx):
         if len(s_):
             m1 = s_[s_.index <= s_.index[-1] - pd.Timedelta(days=30)]
             ch = (s_.iloc[-1] - m1.iloc[-1]) if len(m1) else None
-            kp.append((f"{FX_LABEL[c]} ({s_.index[-1]:%m/%d} 기준)", f"{s_.iloc[-1]:,.2f}",
+            _asof = hist["asof"].iloc[-1] if "asof" in hist else s_.index[-1]
+            kp.append((f"{FX_LABEL[c]} ({_asof:%m/%d} 고시)", f"{s_.iloc[-1]:,.2f}",
                        (f"1개월 전보다 {ch:+,.2f}" if ch is not None else "") + f" · 1년 {s_.min():,.0f}~{s_.max():,.0f}",
                        "bad" if ch and ch > 0 else ("good" if ch and ch < 0 else "")))
         else:
