@@ -479,7 +479,156 @@ def is_purchase_sheet(raw: pd.DataFrame, sheet_name: str) -> bool:
     return "매입" in sheet_name and "PO" not in sheet_name.upper()
 
 
-PARSER_VERSION = 13     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
+# ─────────────────────────────── 수입원가 · 환율 ───────────────────────────────
+def _cur_code(v):
+    t = str(v or "").strip().upper()
+    if any(k in t for k in ("USD", "$", "달러", "DOLLAR")):
+        return "USD"
+    if any(k in t for k in ("CNY", "CNH", "RMB", "위안", "元", "¥", "YUAN")):
+        return "CNY"
+    return None
+
+
+def is_import_sheet(raw: pd.DataFrame, sheet_name: str) -> bool:
+    if "수입원가" in sheet_name.replace(" ", ""):
+        return True
+    for r in range(min(10, raw.shape[0])):
+        vals = [clean_txt(x).upper() for x in raw.iloc[r].tolist()]
+        if any("FOB" in v for v in vals) and any("통화" in v for v in vals):
+            return True
+    return False
+
+
+def parse_import_sheet(raw: pd.DataFrame, sheet_name: str) -> dict:
+    """'수입원가' 시트: [품명 | 통화(USD/CNY) | FOB 단가 | 개당 운임(원) | 공급가]. 상품당 한 줄, 한 번 등록해 두면 됨."""
+    hr = next((r for r in range(min(15, raw.shape[0]))
+               if any("FOB" in clean_txt(x).upper() for x in raw.iloc[r].tolist())
+               and any("통화" in clean_txt(x) for x in raw.iloc[r].tolist())), None)
+    if hr is None:
+        raise ValueError("'통화'와 'FOB 단가' 머리글을 찾지 못했어요")
+    hdr = [clean_txt(x) for x in raw.iloc[hr].tolist()]
+
+    def col(*keys):
+        return next((i for i, h in enumerate(hdr) if h and any(k in h.upper() for k in keys)), None)
+    c_nm, c_cur, c_fob = col("품명", "상품명"), col("통화"), col("FOB")
+    c_fr, c_pr = col("운임", "부대"), col("공급가", "판매가")
+    rows, bad = [], []
+    for r in range(hr + 1, raw.shape[0]):
+        v = raw.iloc[r].tolist()
+        nm = v[c_nm] if c_nm is not None else None
+        if not clean_txt(nm):
+            continue
+        cur, fob = _cur_code(v[c_cur]) if c_cur is not None else None, to_num(v[c_fob]) if c_fob is not None else None
+        if not cur or not fob:
+            bad.append(re.sub(r"\s+", " ", str(nm)).strip())
+            continue
+        rows.append(dict(name=re.sub(r"\s+", " ", str(nm)).strip(), cur=cur, fob=float(fob),
+                         freight=float(to_num(v[c_fr]) or 0.0) if c_fr is not None else 0.0,
+                         price=(to_num(v[c_pr]) or None) if c_pr is not None else None))
+    return dict(name=sheet_name, rows=rows, bad=bad)
+
+
+EXIM_URLS = ("https://oapi.koreaexim.go.kr/site/program/financial/exchangeJSON",
+             "https://www.koreaexim.go.kr/site/program/financial/exchangeJSON")
+EXIM_CODES = {"USD": ("USD",), "CNY": ("CNH", "CNY")}
+FX_LABEL = {"USD": "원/달러", "CNY": "원/위안"}
+FX_DEFAULT = {"USD": 1400.0, "CNY": 195.0}
+
+
+class FxError(Exception):
+    pass
+
+
+def _exim_day(key: str, d: date) -> dict:
+    """수출입은행 고시 매매기준율 하루치 → {'USD': 1405.5, 'CNY': 195.2}. 주말·공휴일·고시 전(11시 전)이면 {}."""
+    import requests
+    last = None
+    for u in EXIM_URLS:
+        try:
+            with requests.Session() as s:
+                r = s.get(u, params=dict(authkey=key, searchdate=f"{d:%Y%m%d}", data="AP01"), timeout=15,
+                          headers={"User-Agent": "Mozilla/5.0"})
+                r.raise_for_status()
+                js = r.json() if r.text.strip() else []
+        except Exception as e:          # 새 도메인 실패 시 예전 도메인으로 한 번 더
+            last = e
+            continue
+        out = {}
+        for x in js or []:
+            res = x.get("result")
+            if res == 3:
+                raise FxError("수출입은행 인증키가 맞지 않아요")
+            if res == 4:
+                raise FxError("오늘 수출입은행 조회 한도(1,000회)를 다 썼어요")
+            cu = str(x.get("cur_unit", "")).strip().upper()
+            for k, codes in EXIM_CODES.items():
+                if cu in codes:
+                    val = to_num(str(x.get("deal_bas_r", "")).replace(",", ""))
+                    if val:
+                        out[k] = float(val)
+        return out
+    raise FxError(f"수출입은행 서버에 연결하지 못했어요 ({type(last).__name__})")
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner="수출입은행 고시 환율 불러오는 중… (처음 한 번만 1~2분)")
+def fetch_fx_history(key: str, today_iso: str, days: int = 366):
+    """최근 days일 일별 매매기준율. 받은 날짜는 서버 파일에 저장해 두고 새 날짜만 조회 (하루 한도 1,000회 보호)."""
+    import json
+    import os
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+    path = os.path.join(tempfile.gettempdir(), f"exim_fx_{hashlib.md5(key.encode()).hexdigest()[:8]}.json")
+    today = date.fromisoformat(today_iso)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cache = json.load(fh)
+    except Exception:
+        cache = {}
+    need = []
+    for i in range(days):
+        d = today - timedelta(days=i)
+        k = d.isoformat()
+        if d.weekday() >= 5 or (k in cache and (d < today or cache[k])):
+            continue                     # 주말 건너뜀 · 지난 날짜는 한 번 받으면 끝(공휴일 빈 값 포함) · 오늘은 고시될 때까지 다시
+        need.append(d)
+    errs = []
+    if need:
+        try:                             # 첫 건으로 인증키·한도부터 확인
+            v0 = _exim_day(key, need[0])
+            if need[0] < today or v0:
+                cache[need[0].isoformat()] = v0
+            rest = need[1:]
+        except FxError as e:
+            errs.append(str(e))
+            rest = []
+
+        def job(d):
+            try:
+                return d, _exim_day(key, d), None
+            except FxError as e:
+                return d, None, str(e)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for d, v, e in ex.map(job, rest):
+                if e:
+                    errs.append(e)
+                elif d < today or v:
+                    cache[d.isoformat()] = v
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(cache, fh)
+        except Exception:
+            pass
+    recs = [dict(date=date.fromisoformat(k), **v) for k, v in cache.items()
+            if v and today - timedelta(days=days) < date.fromisoformat(k) <= today]
+    if not recs:
+        return pd.DataFrame(columns=["USD", "CNY"]), sorted(set(errs))
+    df = pd.DataFrame(recs).set_index("date").sort_index()
+    df.index = pd.to_datetime(df.index)
+    df = df.reindex(pd.date_range(df.index.min(), pd.Timestamp(today)), method="ffill")   # 주말·공휴일은 직전 영업일 값
+    return df[[c for c in ("USD", "CNY") if c in df.columns]], sorted(set(errs))
+
+
+PARSER_VERSION = 14     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
 
 
 @st.cache_data(show_spinner="엑셀 분석 중...")
@@ -487,11 +636,13 @@ def load_workbook(file_bytes: bytes, parser_version: int = PARSER_VERSION) -> di
     """월별 재고 시트와 쿠팡 PO 이력 시트를 나눠 읽는다. 형식이 맞지 않는 시트는 건너뛰고 이유를 남긴다."""
     import io
     xl = pd.ExcelFile(io.BytesIO(file_bytes))
-    sheets, po, skipped, targets, manual, purchases = [], [], [], {}, [], []
+    sheets, po, skipped, targets, manual, purchases, imports = [], [], [], {}, [], [], []
     for s in xl.sheet_names:
         raw = xl.parse(s, header=None)
         try:
-            if "기타매출" in s or "매출입력" in s:
+            if is_import_sheet(raw, s):
+                imports.append(parse_import_sheet(raw, s))
+            elif "기타매출" in s or "매출입력" in s:
                 manual += parse_manual_sales(raw, today_kst().year)
             elif is_purchase_sheet(raw, s):
                 purchases.append(parse_purchase_sheet(raw, s))
@@ -503,7 +654,7 @@ def load_workbook(file_bytes: bytes, parser_version: int = PARSER_VERSION) -> di
                 sheets.append(parse_sheet(raw, s, today_kst().year))
         except Exception as e:          # 메모 탭 등 형식이 다른 시트 때문에 전체가 멈추지 않도록
             skipped.append(f"{s}: {e}")
-    return dict(sheets=sheets, po=po, skipped=skipped, targets=targets, manual=manual, purchases=purchases)
+    return dict(sheets=sheets, po=po, skipped=skipped, targets=targets, manual=manual, purchases=purchases, imports=imports)
 
 
 def as_date(v):
@@ -2609,6 +2760,212 @@ def _sim_card(nm, lst, it, sim0, sim1, ev0, ev1, m0, m1, has_po, base, cur, warn
             f"{body}" + "".join(f"<div class='sim-warn'>{esc(w)}</div>" for w in warn) + "</div>")
 
 
+def import_template(rows) -> bytes:
+    """'수입원가' 시트 템플릿. rows = [(품명, 통화, FOB, 운임, 공급가)]"""
+    import io
+    df = pd.DataFrame([{"품명": n, "통화": c, "FOB 단가": f, "개당 운임(원)": fr, "공급가": p} for n, c, f, fr, p in rows],
+                      columns=["품명", "통화", "FOB 단가", "개당 운임(원)", "공급가"])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        df.to_excel(xw, sheet_name="수입원가", index=False)
+        ws = xw.sheets["수입원가"]
+        for col, w in zip("ABCDEFG", (46, 8, 11, 14, 10, 4, 70)):
+            ws.column_dimensions[col].width = w
+        notes = ["상품당 한 줄. 한 번 등록해 두고 공장 단가·운임이 바뀔 때만 고치세요.",
+                 "통화: USD 또는 CNY (달러/위안이라고 적어도 됨)",
+                 "FOB 단가: 개당 외화 단가 (예: 2.92)",
+                 "개당 운임(원): 운임·통관·트럭 등 도착지 비용 ÷ 수량 (예: 121)",
+                 "공급가: 쿠팡 공급가. 비워 두면 쿠팡PO 탭의 최근 단가를 씁니다.",
+                 "품명은 쿠팡PO 탭 품명과 같게 적으면 자동 연결됩니다."]
+        for i, t in enumerate(notes):
+            ws.cell(row=2 + i, column=7, value=t)
+    return buf.getvalue()
+
+
+def _fx_key():
+    try:
+        k = st.secrets.get("KOREAEXIM_KEY", "")
+    except Exception:
+        k = ""
+    return str(k or "").strip()
+
+
+def render_fx_tab(ctx):
+    base = ctx["base"]
+    imp = [r for p in ctx["wb"].get("imports", []) for r in p["rows"]]
+    sec("💱 환율 · 수입 마진", "공장 단가(FOB)는 달러·위안 그대로 두고 환율만 바꿔서 원가·마진을 다시 계산합니다. "
+        "환율은 한국수출입은행 고시 매매기준율(매일 오전 11시쯤 고시) · 공급가와 원가 모두 VAT 없이 비교합니다.")
+    if not imp:
+        st.info("엑셀에 '수입원가' 시트를 만들어 [품명 | 통화 | FOB 단가 | 개당 운임(원) | 공급가]를 상품당 한 줄씩 적으면 "
+                "여기서 환율별 마진을 볼 수 있어요. 아래 템플릿에 기저귀·모니터필름 품명을 미리 넣어 뒀어요.")
+        names = [i.name for i in ctx["items"] if ctx["item_group"].get(i.name) in ("강아지 기저귀", "모니터보호필름")]
+        st.download_button("⬇️ 수입원가 시트 템플릿 (.xlsx)",
+                           import_template([(n, "USD" if "실속형" in n and "남아용 50매 중형" in n else "",
+                                             2.92 if "실속형" in n and "남아용 50매 중형" in n else None,
+                                             121 if "실속형" in n and "남아용 50매 중형" in n else None, None)
+                                            for n in names] or [("품명", "USD", 2.92, 121, 5070)]),
+                           file_name="수입원가_템플릿.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        return
+
+    # ── 공급가: 시트 값 우선, 없으면 쿠팡 PO 최근 단가
+    po_last = {}
+    for r in sorted(ctx["po_recs"], key=lambda r: r["date"]):
+        if r.get("price"):
+            po_last[r["name"]] = (r["price"], r["date"])
+    pm = auto_match([r["name"] for r in imp], list(po_last), exclusive=False) if po_last else {}
+    rows = []
+    for r in imp:
+        po_nm = (pm.get(r["name"]) or (None,))[0]
+        price, src = r["price"], "시트"
+        if not price and po_nm:
+            price, src = po_last[po_nm][0], f"쿠팡 PO {po_last[po_nm][1]:%m/%d}"
+        rows.append(dict(r, price=price, src=src if price else "공급가 없음", po=po_nm))
+    curs = [c for c in ("USD", "CNY") if any(r["cur"] == c for r in rows)]
+
+    # ── 환율 불러오기
+    key = _fx_key()
+    if not key:
+        key = st.session_state.get("fx_key_tmp", "")
+        with st.expander("🔑 수출입은행 인증키 설정 (처음 한 번)", expanded=not key):
+            st.markdown("1. 한국수출입은행 '환율 Open API' 페이지에서 인증키를 무료로 발급받으세요.\n"
+                        "2. Streamlit 앱 관리 화면 → ⋮ → **Settings → Secrets**에 아래 한 줄을 넣고 저장하면 팀 전체에 적용돼요.\n"
+                        "```\nKOREAEXIM_KEY = \"발급받은키\"\n```\n"
+                        "급하면 아래 칸에 넣어서 지금 화면에서만 써 볼 수도 있어요.")
+            k_ = st.text_input("인증키 (이 화면에서만 사용)", value=key, type="password", key="fx_key_input")
+            if k_ != key:
+                st.session_state["fx_key_tmp"] = k_.strip()
+                key = k_.strip()
+    hist, errs = (fetch_fx_history(key, today_kst().isoformat()) if key else (pd.DataFrame(columns=["USD", "CNY"]), []))
+    for e in errs:
+        st.warning(f"환율 조회: {e}")
+    if key and hist.empty and not errs:
+        st.warning("받아 온 환율이 없어요. 잠시 뒤 새로고침해 보세요.")
+
+    # ── KPI: 최신 환율
+    latest = {c: (float(hist[c].dropna().iloc[-1]) if c in hist and hist[c].notna().any() else None) for c in ("USD", "CNY")}
+    kp = []
+    for c in curs:
+        s_ = hist[c].dropna() if c in hist else pd.Series(dtype=float)
+        if len(s_):
+            m1 = s_[s_.index <= s_.index[-1] - pd.Timedelta(days=30)]
+            ch = (s_.iloc[-1] - m1.iloc[-1]) if len(m1) else None
+            kp.append((f"{FX_LABEL[c]} ({s_.index[-1]:%m/%d} 고시)", f"{s_.iloc[-1]:,.2f}",
+                       (f"1개월 전보다 {ch:+,.2f}" if ch is not None else "") + f" · 1년 {s_.min():,.0f}~{s_.max():,.0f}",
+                       "bad" if ch and ch > 0 else ("good" if ch and ch < 0 else "")))
+        else:
+            kp.append((FX_LABEL[c], "-", "인증키를 넣으면 고시 환율이 나와요", ""))
+    if kp:
+        st.markdown("<div class='kpi-grid'>" + "".join(
+            f"<div class='kpi'><div class='l'>{l_}</div><div class='v'>{v_}</div><div class='s {c_}'>{s_}</div></div>"
+            for l_, v_, s_, c_ in kp) + "</div>", unsafe_allow_html=True)
+
+    # ── 환율 넣어 보기
+    st.write("")
+    sec("🧮 환율을 넣어 보면", "기본값은 최신 고시 환율. 숫자를 바꾸면 아래 표가 바로 다시 계산돼요.")
+    rate = {}
+    cols_ = st.columns(len(curs) + 1)
+    for i, c in enumerate(curs):
+        with cols_[i]:
+            rate[c] = st.number_input(FX_LABEL[c], min_value=1.0, value=round(latest[c] or FX_DEFAULT[c], 2),
+                                      step=10.0 if c == "USD" else 1.0, format="%.2f", key=f"fx_rate_{c}")
+
+    def calc(r, rt):
+        cost = r["fob"] * rt + r["freight"]
+        if not r["price"]:
+            return cost, None, None
+        return cost, r["price"] - cost, (r["price"] - cost) / r["price"] * 100
+
+    tbl = []
+    for r in rows:
+        cost, mg, mr = calc(r, rate[r["cur"]])
+        be = (r["price"] - r["freight"]) / r["fob"] if r["price"] else None
+        tbl.append({"품명": disp(r["name"]), "통화": r["cur"], "FOB 단가": r["fob"], "개당 운임": r["freight"],
+                    "원가": cost, "공급가": r["price"], "개당 마진": mg, "마진율": mr,
+                    "손익분기 환율": be, "지금보다 여유": (be - rate[r["cur"]]) if be else None, "공급가 기준": r["src"]})
+    df = pd.DataFrame(tbl).sort_values(["통화", "마진율"], na_position="last")
+    wide(st.dataframe, df, hide_index=True,
+         column_config={"FOB 단가": st.column_config.NumberColumn("FOB 단가", format="%.2f"),
+                        "개당 운임": num_col("개당 운임"), "원가": num_col("원가"), "공급가": num_col("공급가"),
+                        "개당 마진": num_col("개당 마진"),
+                        "마진율": st.column_config.NumberColumn("마진율", format="%.1f%%"),
+                        "손익분기 환율": st.column_config.NumberColumn("손익분기 환율", format="%.0f",
+                                                                    help="이 환율을 넘으면 개당 마진이 0 아래로 내려가요"),
+                        "지금보다 여유": st.column_config.NumberColumn("지금보다 여유", format="%+.0f",
+                                                                    help="손익분기 환율 − 위 입력 환율. 작을수록 환율 상승에 약해요")})
+    if any(not r["price"] for r in rows):
+        st.caption("공급가 없음: 시트에 공급가가 비어 있고 쿠팡 PO에서도 같은 품명을 못 찾은 품목이에요.")
+
+    # ── 환율 구간별 마진율
+    st.write("")
+    sec("📊 환율 구간별 마진율", "칸 = 그 환율일 때 마진율. 빨강 = 적자, 주황 = 5% 미만.")
+    for c in curs:
+        step = 50 if c == "USD" else 5
+        mid = round(rate[c] / step) * step
+        grid = [mid + step * k for k in range(-3, 4)]
+        g_rows = []
+        for r in [r for r in rows if r["cur"] == c and r["price"]]:
+            g_rows.append({"품명": disp(r["name"]), **{f"{g:,.0f}": calc(r, g)[2] for g in grid}})
+        if not g_rows:
+            continue
+        gdf = pd.DataFrame(g_rows)
+
+        def _bg(v):
+            if v is None or pd.isna(v):
+                return ""
+            return ("background-color: #f8d7d3; color: #9c2a1c" if v < 0 else
+                    "background-color: #fde8cf; color: #8a4b08" if v < 5 else "")
+        sty = gdf.style.format({k: "{:.1f}%" for k in gdf.columns if k != "품명"})
+        sty = sty.map(_bg, subset=[k for k in gdf.columns if k != "품명"]) if hasattr(sty, "map") else \
+            sty.applymap(_bg, subset=[k for k in gdf.columns if k != "품명"])
+        st.markdown(f"**{FX_LABEL[c]}**")
+        wide(st.dataframe, sty, hide_index=True)
+
+    # ── 최근 1년 추이
+    st.write("")
+    sec("📈 최근 1년 환율과 마진율 추이", "등록한 FOB 단가로 그날 고시 환율에 샀다고 가정한 마진율이에요 (실제 송금 환율·우대율과는 조금 달라요).")
+    if hist.empty:
+        st.caption("인증키를 넣으면 최근 1년 고시 환율로 그래프가 그려져요.")
+        return
+    opts = [r["name"] for r in rows if r["price"] and r["cur"] in hist]
+    pick = st.multiselect("볼 상품", opts, default=opts[:8], format_func=disp, key="fx_pick")
+    from plotly.subplots import make_subplots
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.62, 0.38], vertical_spacing=0.06,
+                        specs=[[{}], [{"secondary_y": True}]])
+    for i, nm in enumerate(pick):
+        r = next(x for x in rows if x["name"] == nm)
+        s_ = hist[r["cur"]]
+        mr = (r["price"] - (r["fob"] * s_ + r["freight"])) / r["price"] * 100
+        fig.add_trace(go.Scatter(x=s_.index, y=mr, name=disp(nm), mode="lines",
+                                 line=dict(width=1.8, color=GROUP_COLORS[i % len(GROUP_COLORS)]),
+                                 customdata=s_.values,
+                                 hovertemplate=f"{html.escape(disp(nm))}<br>%{{x|%Y-%m-%d}} · 환율 %{{customdata:,.2f}}<br>"
+                                               "마진율 %{y:.1f}%<extra></extra>"), row=1, col=1)
+    fig.add_hline(y=0, line=dict(color=C["loss"], width=1, dash="dot"), row=1, col=1)
+    for c, sec_y, colr in (("USD", False, C["act"]), ("CNY", True, C["rec"])):
+        if c in hist and c in curs:
+            fig.add_trace(go.Scatter(x=hist.index, y=hist[c], name=FX_LABEL[c], mode="lines",
+                                     line=dict(width=1.6, color=colr),
+                                     hovertemplate=f"{FX_LABEL[c]} %{{y:,.2f}}<extra></extra>"),
+                          row=2, col=1, secondary_y=sec_y)
+    fig.update_yaxes(title_text="마진율 (%)", ticksuffix="%", row=1, col=1)
+    fig.update_yaxes(title_text="원/달러", row=2, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="원/위안", row=2, col=1, secondary_y=True, showgrid=False)
+    wide(st.plotly_chart, style_fig(fig, height=560))
+
+    # ── 1년 중 환율별 요약
+    s_rows = []
+    for r in [r for r in rows if r["price"] and r["cur"] in hist]:
+        s_ = hist[r["cur"]].dropna()
+        pts = {"최저 환율일": s_.min(), "1년 평균": s_.mean(), "최고 환율일": s_.max(), "최신 고시": s_.iloc[-1]}
+        s_rows.append({"품명": disp(r["name"]), "통화": r["cur"], **{k: calc(r, v)[2] for k, v in pts.items()}})
+    if s_rows:
+        st.markdown("**최근 1년 환율별 마진율**")
+        wide(st.dataframe, pd.DataFrame(s_rows), hide_index=True,
+             column_config={k: st.column_config.NumberColumn(k, format="%.1f%%")
+                            for k in ("최저 환율일", "1년 평균", "최고 환율일", "최신 고시")})
+
+
 def render_simulator(ctx):
     base, items, inv = ctx["base"], ctx["items"], ctx["inv_df"]
     byname = {i.name: i for i in items}
@@ -2898,6 +3255,9 @@ def build_notes(ctx):
     base, items, sheets, wb = ctx["base"], ctx["items"], ctx["sheets"], ctx["wb"]
     po_recs, po_names, mapping = ctx["po_recs"], ctx["po_names"], ctx["mapping"]
     notes = []
+    for p in wb.get("imports", []):
+        notes.append(f"[{p['name']}] 수입원가 {len(p['rows'])}개 상품 인식"
+                     + (f", 통화나 FOB 단가가 비어 빠진 상품 {len(p['bad'])}개: {', '.join(p['bad'][:8])}" if p["bad"] else ""))
     for p in wb.get("purchases", []):
         notes.append(f"[{p['name']}] 매입 {len(p['rows'])}행 인식" + (f", 날짜·수량·금액을 못 읽은 행 {p['bad']}개 제외" if p["bad"] else ""))
         for m_ in p.get("mismatch", []):
@@ -3062,8 +3422,8 @@ def main():
                 + (f" · 마지막 PO {max(r['date'] for r in po_recs):%m/%d}" if po_recs else "") + "</div>",
                 unsafe_allow_html=True)
 
-    t_home, t_rev, t_buy, t_inv, t_sim, t_data = st.tabs(
-        ["🏠 홈", "💰 매출 · 쿠팡 PO", "💵 매입 · 마진", "📦 재고 · 공장 발주", "🏭 발주 시뮬레이터", "🛠️ 데이터 설정"])
+    t_home, t_rev, t_buy, t_fx, t_inv, t_sim, t_data = st.tabs(
+        ["🏠 홈", "💰 매출 · 쿠팡 PO", "💵 매입 · 마진", "💱 환율 · 수입 마진", "📦 재고 · 공장 발주", "🏭 발주 시뮬레이터", "🛠️ 데이터 설정"])
 
     # ── 데이터 설정 ①: 입고 일정 보정 (품목 계산 전에 반영)
     latest_sheet = data_sheets(sheets)[-1]
@@ -3202,6 +3562,16 @@ def main():
             "'매입 · 마진' 탭에서 매출과 비교합니다. 금액은 VAT 별도(공급가) 기준입니다.")
         st.download_button("⬇️ 매입 시트 템플릿 (.xlsx)", purchase_template(sorted(i.name for i in items)),
                            file_name="매입_템플릿.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.divider()
+        sec("💱 수입원가 입력 ('수입원가' 시트)",
+            "해외에서 들여오는 상품을 [품명 | 통화(USD/CNY) | FOB 단가 | 개당 운임(원) | 공급가]로 한 번 등록해 두면 "
+            "'💱 환율 · 수입 마진' 탭에서 환율별 마진을 봅니다. 공급가를 비우면 쿠팡 PO 최근 단가를 씁니다.")
+        _reg = {r["name"]: r for p in wb.get("imports", []) for r in p["rows"]}
+        _nm = [i.name for i in items if group_of(i.name, rules) in ("강아지 기저귀", "모니터보호필름")] or sorted(i.name for i in items)[:3]
+        st.download_button("⬇️ 수입원가 시트 템플릿 (.xlsx)",
+                           import_template([(n, _reg[n]["cur"], _reg[n]["fob"], _reg[n]["freight"], _reg[n]["price"]) if n in _reg
+                                            else (n, None, None, None, None) for n in _nm]),
+                           file_name="수입원가_템플릿.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     targets = {}
     for (y, m) in tmonths:
         for _, r_ in tedit.iterrows():
@@ -3299,6 +3669,11 @@ def main():
         render_inventory(ctx)
     with t_buy:
         render_purchase_tab(ctx)
+    with t_fx:
+        try:
+            render_fx_tab(ctx)
+        except Exception as e:           # 환율 탭 오류가 다른 탭을 막지 않도록
+            st.error(f"환율 탭을 그리는 중 오류가 났어요: {e}")
     with t_sim:
         render_simulator(ctx)
     with t_data:
