@@ -1554,7 +1554,10 @@ def style_fig(fig, height=None, legend=True, title=None):
         lay["height"] = height
     fig.update_layout(**lay)
     fig.update_xaxes(gridcolor="rgba(128,128,128,0.15)")
-    if any(isinstance(x, str) and re.match(r"^\d+년 \d+월$", x) for tr in fig.data for x in (getattr(tr, "x", None) or [])):
+    def _xs(tr):                 # x가 배열(날짜 등)이어도 안전하게
+        x_ = getattr(tr, "x", None)
+        return [] if x_ is None else list(x_)
+    if any(isinstance(x, str) and re.match(r"^\d+년 \d+월$", x) for tr in fig.data for x in _xs(tr)):
         fig.update_xaxes(type="category")
     fig.update_yaxes(gridcolor="rgba(128,128,128,0.15)", zerolinecolor="rgba(128,128,128,0.3)")
     return fig
