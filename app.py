@@ -546,7 +546,7 @@ def _exim_day(key: str, d: date) -> dict:
     for u in EXIM_URLS:
         try:
             with requests.Session() as s:
-                r = s.get(u, params=dict(authkey=key, searchdate=f"{d:%Y%m%d}", data="AP01"), timeout=15,
+                r = s.get(u, params=dict(authkey=key, searchdate=f"{d:%Y%m%d}", data="AP01"), timeout=(6, 30),
                           headers={"User-Agent": "Mozilla/5.0"})
                 r.raise_for_status()
                 js = r.json() if r.text.strip() else []
@@ -626,6 +626,48 @@ def fetch_fx_history(key: str, today_iso: str, days: int = 366):
     df.index = pd.to_datetime(df.index)
     df = df.reindex(pd.date_range(df.index.min(), pd.Timestamp(today)), method="ffill")   # 주말·공휴일은 직전 영업일 값
     return df[[c for c in ("USD", "CNY") if c in df.columns]], sorted(set(errs))
+
+
+@st.cache_data(ttl=3 * 3600, show_spinner="환율 불러오는 중…")
+def fetch_fx_ecb(today_iso: str, days: int = 366):
+    """유럽중앙은행 기준환율(Frankfurter 무료 API, 키 필요 없음). KRW/USD, KRW/CNY = KRW ÷ CNY. 수출입은행 연결이 안 될 때 대신 사용."""
+    import requests
+    today = date.fromisoformat(today_iso)
+    start = today - timedelta(days=days - 1)
+    last = None
+    for host in ("https://api.frankfurter.dev/v1", "https://api.frankfurter.app"):
+        try:
+            r = requests.get(f"{host}/{start:%Y-%m-%d}..{today:%Y-%m-%d}", params=dict(base="USD", symbols="KRW,CNY"),
+                             timeout=(6, 30), headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            rates = r.json().get("rates", {})
+            recs = [dict(date=pd.Timestamp(d), USD=v["KRW"], CNY=v["KRW"] / v["CNY"])
+                    for d, v in rates.items() if v.get("KRW") and v.get("CNY")]
+            if not recs:
+                return pd.DataFrame(columns=["USD", "CNY"]), ["유럽중앙은행 환율 데이터가 비어 있어요"]
+            df = pd.DataFrame(recs).set_index("date").sort_index()
+            df = df.reindex(pd.date_range(df.index.min(), pd.Timestamp(today)), method="ffill")
+            return df[["USD", "CNY"]], []
+        except Exception as e:
+            last = e
+    return pd.DataFrame(columns=["USD", "CNY"]), [f"유럽중앙은행 환율도 불러오지 못했어요 ({type(last).__name__})"]
+
+
+def load_fx(key: str):
+    """수출입은행 고시 환율 우선. 키가 없거나 서버 연결이 안 되면 유럽중앙은행 기준환율로 대신. → (df, 경고, 출처)"""
+    today = today_kst().isoformat()
+    msgs = []
+    if key:
+        df, errs = fetch_fx_history(key, today)
+        if not df.empty:
+            return df, errs, "한국수출입은행 고시 매매기준율"
+        msgs += errs
+    df, errs = fetch_fx_ecb(today)
+    if not df.empty:
+        why = "수출입은행 서버에 연결이 안 돼서" if key else "수출입은행 인증키가 없어서"
+        msgs.append(f"{why} 유럽중앙은행 기준환율로 대신 보여드려요. 국내 고시 환율과 몇 원 차이가 날 수 있어요.")
+        return df, msgs, "유럽중앙은행 기준환율 (대체)"
+    return df, msgs + errs, ""
 
 
 PARSER_VERSION = 14     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
@@ -2836,9 +2878,11 @@ def render_fx_tab(ctx):
             if k_ != key:
                 st.session_state["fx_key_tmp"] = k_.strip()
                 key = k_.strip()
-    hist, errs = (fetch_fx_history(key, today_kst().isoformat()) if key else (pd.DataFrame(columns=["USD", "CNY"]), []))
+    hist, errs, fx_src = load_fx(key)
     for e in errs:
         st.warning(f"환율 조회: {e}")
+    if fx_src:
+        st.caption(f"환율 출처: {fx_src}")
     if key and hist.empty and not errs:
         st.warning("받아 온 환율이 없어요. 잠시 뒤 새로고침해 보세요.")
 
@@ -2850,7 +2894,7 @@ def render_fx_tab(ctx):
         if len(s_):
             m1 = s_[s_.index <= s_.index[-1] - pd.Timedelta(days=30)]
             ch = (s_.iloc[-1] - m1.iloc[-1]) if len(m1) else None
-            kp.append((f"{FX_LABEL[c]} ({s_.index[-1]:%m/%d} 고시)", f"{s_.iloc[-1]:,.2f}",
+            kp.append((f"{FX_LABEL[c]} ({s_.index[-1]:%m/%d} 기준)", f"{s_.iloc[-1]:,.2f}",
                        (f"1개월 전보다 {ch:+,.2f}" if ch is not None else "") + f" · 1년 {s_.min():,.0f}~{s_.max():,.0f}",
                        "bad" if ch and ch > 0 else ("good" if ch and ch < 0 else "")))
         else:
