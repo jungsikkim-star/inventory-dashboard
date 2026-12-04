@@ -3342,7 +3342,13 @@ def build_notes(ctx):
             notes.append(f"매입 품명을 유사 이름으로 연결: {'; '.join(fz)}")
     pol = [f"{g}: {p['note']}" for g, p in GROUP_POLICY.items()]
     notes.append("상품군별 공급 방식 적용 → " + " / ".join(pol))
-    empty = [s["name"] for s in sheets if not s.get("has_data", True)]
+    if wb.get("ignored"):
+        notes.append(f"월 시트가 아니어서 계산에 쓰지 않은 시트 {len(wb['ignored'])}개: {', '.join(wb['ignored'])}")
+    old = [s["name"] for s in sheets if s.get("has_data", True) and s["missing"] and s["name"] != ctx["latest"]]
+    if old:
+        notes.append(f"지난 달 시트 {', '.join(old)}에는 납품 MOQ·VF재고·평택재고 칸이 없어 출고 이력만 읽었습니다 "
+                     f"(재고·MOQ는 '{ctx['latest']}' 시트 기준).")
+    empty = [s["name"] for s in sheets if not s.get("has_data", True) and re.fullmatch(r"\s*\d{1,2}\s*월\s*", s["name"])]
     if empty:
         notes.append(f"재고·출고가 비어 있는 시트 {', '.join(empty)}는 아직 작성 전으로 보고 건너뛰었습니다. "
                      f"재고는 '{ctx['latest']}' 시트 기준입니다.")
@@ -3426,14 +3432,21 @@ def main():
         return
     sheets = [s for s in wb["sheets"] if s["rows"]]
     po_recs = [r for p in wb["po"] for r in p["rows"]]
-    if wb["skipped"]:
-        st.warning("형식을 인식하지 못해 건너뛴 시트 → " + " / ".join(wb["skipped"]))
+    # 월 시트('9월' 등)가 아닌 예전 메모·정산 탭은 계산에 안 쓰므로 경고 대신 '데이터 점검'에만 남긴다
+    is_month = lambda nm: re.fullmatch(r"\s*\d{1,2}\s*월\s*", str(nm)) is not None
+    skip_warn = [x for x in wb["skipped"] if is_month(x.split(":", 1)[0])]
+    if skip_warn:
+        st.warning("형식을 인식하지 못해 건너뛴 시트 → " + " / ".join(skip_warn))
     if not sheets:
         st.error("품목 행을 찾지 못했습니다. 헤더에 '품명' 컬럼이 있는지 확인해 주세요.")
         return
-    bad = [f"{s['name']}: {', '.join(s['missing'])}" for s in sheets if s["missing"]]
+    # 재고·MOQ는 최신 월 시트 값만 쓰므로, 지난 달 시트(출고 이력만 있는 7·8월 등)에 재고 칸이 없는 건 정상
+    _latest_data = data_sheets(sheets)[-1]
+    bad = [f"{s['name']}: {', '.join(s['missing'])}" for s in [_latest_data] if s["missing"]]
     if bad:
-        st.warning("일부 컬럼을 인식하지 못했습니다 (해당 값은 0으로 처리) → " + " / ".join(bad))
+        st.warning("최신 월 시트에서 일부 컬럼을 인식하지 못했습니다 (해당 값은 0으로 처리) → " + " / ".join(bad))
+    wb["ignored"] = ([x.split(":", 1)[0] for x in wb["skipped"] if not is_month(x.split(":", 1)[0])]
+                     + [s["name"] for s in sheets if not s.get("has_data", True) and not is_month(s["name"])])
     snaps = [s["snapshot"] for s in sheets if s["snapshot"]]
     snapshot = max(snaps) if snaps else None
 
