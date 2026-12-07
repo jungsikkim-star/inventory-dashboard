@@ -3520,6 +3520,7 @@ def build_notes(ctx):
 #   name = "장작 공장"
 #   password = "..."
 #   groups = ["장작"]          # 이 상품군 재고 수량만 보임 (빼거나 ["전체"]면 전 품목 수량)
+#   categories = ["벤플"]      # 재고시트 '구분' (빼면 벤플만, ["전체"]면 밀크런·글로브 포함)
 #   [storage]
 #   github_token = "github_pat_..."              # 비공개 저장소 하나에만 Contents 읽기/쓰기 권한
 #   repo = "jungsikkim-star/inventory-data"      # 반드시 비공개(Private) 저장소
@@ -3570,8 +3571,10 @@ def access_cfg() -> dict:
         p = dict(p)
         if p.get("password"):
             gs = [str(g) for g in (p.get("groups") or [])]
+            cs = [str(c).strip() for c in (p.get("categories") or ["벤플"])]      # 재고시트 '구분' (기본: 벤플만)
             parts.append(dict(name=str(p.get("name") or "거래처"), password=str(p["password"]),
-                              groups=[] if (not gs or "전체" in gs) else gs))     # [] = 전 품목
+                              groups=[] if (not gs or "전체" in gs) else gs,      # [] = 전 품목
+                              cats=[] if "전체" in cs else cs))
     return dict(admin=str(a.get("admin_password") or ""), staff=str(a.get("staff_password") or ""), partners=parts,
                 on=bool(a.get("admin_password") or a.get("staff_password") or parts))
 
@@ -3613,7 +3616,7 @@ def login_gate(cfg) -> dict | None:
             else:
                 p = next((p for p in cfg["partners"] if eq(p["password"], pw)), None)
                 if p:
-                    auth = dict(role="partner", name=p["name"], groups=p["groups"])
+                    auth = dict(role="partner", name=p["name"], groups=p["groups"], cats=p["cats"])
             if auth:
                 ss["auth"], ss["auth_fail"] = auth, 0
                 st.rerun()
@@ -3683,8 +3686,10 @@ def store_put(cfg: dict, data: bytes, fname: str) -> None:
 def render_partner(ctx, auth, when_txt):
     """거래처 화면: 재고 '수량'만 (groups가 있으면 그 상품군만). 금액·단가·매출은 계산만 하고 화면에 보내지 않음."""
     groups = set(auth.get("groups") or [])
+    cats = set(auth.get("cats", ["벤플"]) or [])         # 재고시트 '구분' 필터 (기본 벤플만 · 밀크런·글로브 등 제외)
     base = ctx["base"]
-    its = [i for i in ctx["items"] if not groups or ctx["item_group"].get(i.name) in groups]
+    its = [i for i in ctx["items"] if (not groups or ctx["item_group"].get(i.name) in groups)
+           and (not cats or str(i.cat).strip() in cats)]
     order = {g: k for k, g in enumerate(st.session_state.get("_group_order") or [])}
     st.markdown(f"<div class='app-title'><span class='brand'><b>MP</b> STOCKROOM</span>"
                 f"<span class='tag'>재고 현황 · {html.escape(auth['name'])}</span></div>", unsafe_allow_html=True)
