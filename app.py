@@ -3746,10 +3746,16 @@ def _partner_daily(ctx, its):
     if last is None:
         st.info("출고 기록이 아직 없어요.")
         return
-    c1, c2 = st.columns([3, 2])
+    grps = list(dict.fromkeys(ctx["item_group"].get(it.name, "") for it in its))
+    c1, c0, c2 = st.columns([3, 1.6, 1.4])
     with c1:
         per = st.radio("기간", ["최근 7일", "최근 14일", "최근 30일", "이번 달", "지난 달"], horizontal=True,
                        key="p_out_period", label_visibility="collapsed")
+    if len(grps) > 1:
+        with c0:
+            g_sel = st.selectbox("상품군", ["전체 상품군"] + grps, key="p_out_group", label_visibility="collapsed")
+        if g_sel != "전체 상품군":
+            its = [it for it in its if ctx["item_group"].get(it.name, "") == g_sel]
     if per.startswith("최근"):
         n = int(re.findall(r"\d+", per)[0])
         start, end = last - timedelta(days=n - 1), last
@@ -3770,8 +3776,11 @@ def _partner_daily(ctx, its):
                      **{col[d]: v[d] for d in reversed(days)}})       # 최근 날짜가 왼쪽
     df = pd.DataFrame(rows)
     df = df[df["합계"] > 0].reset_index(drop=True) if st.session_state.get("p_out_hide0", True) else df
+    if st.session_state.get("p_out_sort", False):
+        df = df.sort_values("합계", ascending=False, kind="stable").reset_index(drop=True)
     with c2:
         toggle("출고 없는 품목 숨기기", True, key="p_out_hide0")
+        toggle("출고 많은 순 정렬", False, key="p_out_sort", help="켜면 기간 합계가 큰 품목부터, 끄면 상품군 순서대로")
     st.markdown(f"<div class='kicker'>{start:%Y-%m-%d} ~ {end:%Y-%m-%d} · {len(days)}일 · 마지막 출고 입력일 {last:%m/%d}</div>",
                 unsafe_allow_html=True)
     if df.empty:
@@ -3947,8 +3956,9 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
                 + (f" · 마지막 PO {max(r['date'] for r in po_recs):%m/%d}" if po_recs else "") + "</div>",
                 unsafe_allow_html=True)
 
-    t_home, t_rev, t_buy, t_fx, t_inv, t_sim, t_data = st.tabs(
-        ["🏠 홈", "💰 매출 · 쿠팡 PO", "💵 매입 · 마진", "💱 환율 · 수입 마진", "📦 재고 · 공장 발주", "🏭 발주 시뮬레이터", "🛠️ 데이터 설정"])
+    t_home, t_rev, t_buy, t_fx, t_inv, t_daily, t_sim, t_data = st.tabs(
+        ["🏠 홈", "💰 매출 · 쿠팡 PO", "💵 매입 · 마진", "💱 환율 · 수입 마진", "📦 재고 · 공장 발주", "📈 일일 출고",
+         "🏭 발주 시뮬레이터", "🛠️ 데이터 설정"])
 
     # ── 데이터 설정 ①: 입고 일정 보정 (품목 계산 전에 반영)
     latest_sheet = data_sheets(sheets)[-1]
@@ -4214,6 +4224,9 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
         render_po_tab(ctx)
     with t_inv:
         render_inventory(ctx)
+    with t_daily:
+        _go = {g: k for k, g in enumerate(st.session_state.get("_group_order") or [])}
+        _partner_daily(ctx, sorted(ctx["items"], key=lambda i: (_go.get(ctx["item_group"].get(i.name), 99), i.name)))
     with t_buy:
         render_purchase_tab(ctx)
     with t_fx:
