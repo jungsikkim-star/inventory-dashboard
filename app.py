@@ -3708,11 +3708,25 @@ def render_partner(ctx, auth, when_txt):
 
 def _partner_stock(ctx, its):
     base = ctx["base"]
+    nxt = {}                                        # 품목 → 다음 쿠팡 PO (확정 우선 날짜순, 없으면 예측)
+    for f in ctx["fcs"]:
+        if f.get("item") is None:
+            continue
+        for e in f["events"]:
+            if e["date"] > base and e["kind"] in ("확정", "예측"):
+                cur = nxt.get(f["item"].name)
+                if cur is None or e["date"] < cur[0]:
+                    nxt[f["item"].name] = (e["date"], e["kind"], e["demand"])
+                elif e["date"] == cur[0]:
+                    nxt[f["item"].name] = (cur[0], "확정" if "확정" in (cur[1], e["kind"]) else cur[1], cur[2] + e["demand"])
     rows = []
     for it in its:
         sim, ev = ctx["calc"][it.name]
         so = sim["stockout"]
         inb = [x for x in it.inbound_detail if x["ordered"] and x["arrival"] >= base]
+        inb_by = {}
+        for x in sorted(inb, key=lambda x: x["arrival"]):      # 같은 날 입고는 합쳐서 한 번에
+            inb_by[x["arrival"]] = inb_by.get(x["arrival"], 0) + x["qty"]
         tot = it.main + (0 if it.is_milkrun else it.vf)
         cover = tot / it.adu if it.adu > 0 else None
         over = ""
@@ -3720,7 +3734,9 @@ def _partner_stock(ctx, its):
             over = f"🟣 과재고 ({cover:,.0f}일분)" if cover is not None else "🟣 과재고 (출고 없음)"
         rows.append({"상태": over, "상품군": ctx["item_group"].get(it.name, ""), "품목": disp(it.name), "평택 재고": int(it.main),
                      "VF 재고": None if it.is_milkrun else int(it.vf),
-                     "입고 예정": ", ".join(f"{x['arrival']:%m/%d} {x['qty']:,.0f}" for x in inb[:4]) or "-",
+                     "다음 PO": (f"{nxt[it.name][0].strftime('%y/%m/%d' if nxt[it.name][0].year != base.year else '%m/%d')} {'확정' if nxt[it.name][1] == '확정' else '예상'} "
+                                 f"{'' if nxt[it.name][1] == '확정' else '약 '}{nxt[it.name][2]:,.0f}개") if it.name in nxt else "-",
+                     "입고 예정": ", ".join(f"{d_:%m/%d} {q_:,.0f}" for d_, q_ in list(inb_by.items())[:4]) or "-",
                      "평택 결품 예정일": (base + timedelta(days=so)) if so is not None else None})
     df = pd.DataFrame(rows)
     tot_main = int(df["평택 재고"].sum())
@@ -3737,7 +3753,8 @@ def _partner_stock(ctx, its):
     wide(st.dataframe, df, hide_index=True,
          column_config={"평택 재고": num_col("평택 재고"), "VF 재고": num_col("VF 재고"),
                                 "평택 결품 예정일": st.column_config.DateColumn("평택 결품 예정일", format="YYYY-MM-DD")})
-    st.caption("평택 결품 예정일 = 지금 재고와 확정된 입고·출고 일정대로 갔을 때 평택 재고가 바닥나는 날 (예상치). "
+    st.caption("다음 PO = 쿠팡에서 받은 확정 PO, 없으면 지난 PO 주기로 계산한 예상 날짜·수량 (예상은 실제와 다를 수 있어요). "
+               "평택 결품 예정일 = 지금 재고와 확정된 입고·출고 일정대로 갔을 때 평택 재고가 바닥나는 날 (예상치). "
                "과재고 = 지금 재고가 다음 입고 때까지 + 한 번 발주분 기간보다 훨씬 많은 품목 (N일분 = 지금 재고로 버티는 날 수).")
 
 
