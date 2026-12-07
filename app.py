@@ -3749,14 +3749,23 @@ def _partner_daily(ctx, its):
     grps = list(dict.fromkeys(ctx["item_group"].get(it.name, "") for it in its))
     c1, c0, c2 = st.columns([3, 1.6, 1.4])
     with c1:
-        per = st.radio("기간", ["최근 7일", "최근 14일", "최근 30일", "이번 달", "지난 달"], horizontal=True,
+        per = st.radio("기간", ["최근 7일", "최근 14일", "최근 30일", "이번 달", "지난 달", "직접 선택"], horizontal=True,
                        key="p_out_period", label_visibility="collapsed")
     if len(grps) > 1:
         with c0:
             g_sel = st.selectbox("상품군", ["전체 상품군"] + grps, key="p_out_group", label_visibility="collapsed")
         if g_sel != "전체 상품군":
             its = [it for it in its if ctx["item_group"].get(it.name, "") == g_sel]
-    if per.startswith("최근"):
+    first = min((d for it in its for d, q in it.sales.items() if q), default=last)
+    if per == "직접 선택":
+        rng = st.date_input("기간 (시작일 ~ 종료일)", value=(max(first, last - timedelta(days=13)), last),
+                            min_value=first, max_value=last, key="p_out_range", format="YYYY-MM-DD")
+        rng = tuple(rng) if isinstance(rng, (list, tuple)) else (rng,)
+        if len(rng) < 2:
+            st.caption("달력에서 종료일까지 골라 주세요.")
+            return
+        start, end = min(rng), max(rng)
+    elif per.startswith("최근"):
         n = int(re.findall(r"\d+", per)[0])
         start, end = last - timedelta(days=n - 1), last
     elif per == "이번 달":
