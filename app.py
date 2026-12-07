@@ -1519,6 +1519,9 @@ CSS = """
 .sec {font-size: 1.05rem; font-weight: 700; margin: .4rem 0 .3rem 0;}
 .muted {opacity: .65; font-size: .85rem;}
 .app-title {font-size: 1.35rem; font-weight: 800; letter-spacing: -0.01em; margin: 0 0 2px 0;}
+.app-title .brand {letter-spacing: 0.06em; font-weight: 600;}
+.app-title .brand b {font-weight: 900; color: #1f4e79;}
+.app-title .tag {font-size: 0.85rem; font-weight: 500; color: #8a93a3; margin-left: 10px; letter-spacing: 0;}
 .kpi-grid {display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-bottom: 4px;}
 .kpi {border: 1px solid rgba(127,127,127,0.2); border-radius: 12px; padding: 12px 16px; background: rgba(127,127,127,0.05);}
 .kpi .l {font-size: .8rem; opacity: .7;} .kpi .v {font-size: 1.55rem; font-weight: 800; line-height: 1.25; margin: 2px 0;}
@@ -3503,6 +3506,37 @@ def _secret(section):
         return {}
 
 
+LOGIN_CSS = """
+<style>
+[data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] {display: none;}
+header[data-testid="stHeader"] {background: transparent;}
+.stApp {
+  background:
+    radial-gradient(1200px 520px at 50% -8%, rgba(31,78,121,0.16), transparent 70%),
+    radial-gradient(700px 380px at 88% 110%, rgba(42,157,143,0.10), transparent 70%),
+    linear-gradient(180deg, #f6f8fc 0%, #ffffff 60%);
+}
+.block-container {padding-top: 9vh !important; max-width: 1100px;}
+.lg-hero {text-align: center; margin-bottom: 22px;}
+.lg-logo {width: 60px; height: 60px; margin: 0 auto 18px; border-radius: 18px;
+  background: linear-gradient(135deg, #1f4e79 0%, #2f6fa6 100%);
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 10px 24px rgba(31,78,121,0.28), inset 0 1px 0 rgba(255,255,255,0.25);}
+.lg-eyebrow {font-size: 11px; letter-spacing: 0.18em; color: #2a9d8f; font-weight: 700; margin-bottom: 8px;}
+.lg-title {font-size: 34px; line-height: 1.15; font-weight: 600; color: #14243a; letter-spacing: 0.06em;}
+.lg-title b {font-weight: 900; color: #1f4e79;}
+.lg-sub {margin-top: 10px; font-size: 14px; color: #6b7686;}
+[data-testid="stForm"] {background: #fff; border: 1px solid #e6eaf1 !important; border-radius: 16px;
+  padding: 22px 22px 18px; box-shadow: 0 14px 38px rgba(20,36,58,0.08);}
+[data-testid="stForm"] input {height: 46px; font-size: 15px;}
+[data-testid="stForm"] button[kind="primaryFormSubmit"], [data-testid="stForm"] button[data-testid="stBaseButton-primaryFormSubmit"] {
+  height: 46px; border-radius: 10px; font-weight: 700; font-size: 15px; margin-top: 4px;}
+.lg-foot {text-align: center; margin-top: 18px; font-size: 12px; color: #8a93a3; line-height: 1.7;}
+.lg-foot span {color: #b0b7c3;}
+</style>
+"""
+
+
 def access_cfg() -> dict:
     a = _secret("access")
     parts = []
@@ -3523,13 +3557,23 @@ def login_gate(cfg) -> dict | None:
     ss = st.session_state
     if ss.get("auth"):
         return ss["auth"]
-    st.markdown("<div class='app-title'>쿠팡 VF · 평택 재고 대시보드</div>", unsafe_allow_html=True)
-    c = st.columns([1, 1.2, 1])[1]
+    st.markdown(LOGIN_CSS, unsafe_allow_html=True)
+    c = st.columns([1, 1.05, 1])[1]
     with c:
         lock = ss.get("auth_lock_until", 0) - time.time()
+        st.markdown(
+            "<div class='lg-hero'>"
+            "<div class='lg-logo'><svg viewBox='0 0 24 24' width='30' height='30' fill='none' stroke='#fff' stroke-width='1.8' "
+            "stroke-linecap='round' stroke-linejoin='round'><path d='M21 8l-9-5-9 5 9 5 9-5z'/><path d='M3 8v8l9 5 9-5V8'/>"
+            "<path d='M12 13v8'/><path d='M7.5 5.5l9 5'/></svg></div>"
+            "<div class='lg-title'><b>MP</b> STOCKROOM</div>"
+            "<div class='lg-sub'>평택 · VF 재고와 발주 현황</div>"
+            "</div>", unsafe_allow_html=True)
         with st.form("login"):
-            pw = st.text_input("비밀번호", type="password")
-            ok = st.form_submit_button("들어가기", use_container_width=True)
+            pw = st.text_input("비밀번호", type="password", placeholder="비밀번호를 입력하세요", label_visibility="collapsed")
+            ok = st.form_submit_button("들어가기", type="primary", use_container_width=True)
+        st.markdown(f"<div class='lg-foot'>🔒 사내·협력사 전용 · 비밀번호는 담당자에게 문의하세요<br>"
+                    f"<span>{today_kst():%Y.%m.%d}</span></div>", unsafe_allow_html=True)
         if lock > 0:
             st.error(f"비밀번호를 여러 번 틀려서 {int(lock) + 1}초 뒤에 다시 시도할 수 있어요.")
             return None
@@ -3616,7 +3660,8 @@ def render_partner(ctx, auth, when_txt):
     base = ctx["base"]
     its = [i for i in ctx["items"] if not groups or ctx["item_group"].get(i.name) in groups]
     order = {g: k for k, g in enumerate(st.session_state.get("_group_order") or [])}
-    st.markdown(f"<div class='app-title'>재고 현황 · {html.escape(auth['name'])}</div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='app-title'><span class='brand'><b>MP</b> STOCKROOM</span>"
+                f"<span class='tag'>재고 현황 · {html.escape(auth['name'])}</span></div>", unsafe_allow_html=True)
     st.markdown(f"<div class='kicker'>재고 기준일 {base:%Y-%m-%d}" + (f" · 업데이트 {when_txt}" if when_txt else "")
                 + f" · {' · '.join(sorted(groups)) if groups else '전체 품목'}</div>", unsafe_allow_html=True)
     if not its:
@@ -3648,7 +3693,7 @@ def render_partner(ctx, auth, when_txt):
 
 
 def main():
-    st.set_page_config(layout="wide", page_title="쿠팡 VF & 평택 발주·매출 대시보드", page_icon="📦")
+    st.set_page_config(layout="wide", page_title="MP STOCKROOM", page_icon="📦")
     st.markdown(CSS, unsafe_allow_html=True)
 
     acfg = access_cfg()
@@ -3698,7 +3743,7 @@ def main():
                 st.session_state.pop("auth", None)
                 st.rerun()
     if raw_bytes is None:
-        st.markdown("<div class='app-title'>쿠팡 VF · 평택 발주 · 매출 대시보드</div>", unsafe_allow_html=True)
+        st.markdown("<div class='app-title'><span class='brand'><b>MP</b> STOCKROOM</span><span class='tag'>재고 · 발주 · 매출</span></div>", unsafe_allow_html=True)
         st.info("👈 왼쪽 사이드바에서 통합 마스터 엑셀을 업로드해 주세요. "
                 "('쿠팡PO' 이력 탭 + 월별 재고 시트, 선택적으로 '목표' 시트)" if role in ("admin", "open")
                 else "아직 공유된 파일이 없어요. 관리자가 업로드하면 여기에 보여요.")
@@ -3718,7 +3763,7 @@ def main():
             st.session_state.pop("auth", None)
             st.rerun()
         return
-    st.markdown("<div class='app-title'>쿠팡 VF · 평택 발주 · 매출 대시보드</div>", unsafe_allow_html=True)
+    st.markdown("<div class='app-title'><span class='brand'><b>MP</b> STOCKROOM</span><span class='tag'>재고 · 발주 · 매출</span></div>", unsafe_allow_html=True)
     _dashboard(raw_bytes, fname)
 
 
