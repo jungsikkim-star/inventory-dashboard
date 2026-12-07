@@ -1385,6 +1385,13 @@ def forecast_po(name: str, recs: list, base: date, end: date, item, cfg: dict) -
         raw = (Q - consumed * cfg["mult"]) / r
     else:
         raw = (past[-1][0] - base).days + gap
+    # VF 품목: VF에 재고가 많이 남아 있으면 쿠팡이 바로 PO를 내지 않음
+    # → 'VF 재고(+확정 PO 입고분)가 1회 PO 수량 정도로 줄어드는 날'보다 앞당기지 않음
+    if item is not None and not item.is_milkrun and r > 0:
+        raw_vf = (item.vf + sum(q for _, q in fut) - Q) / r
+        if raw_vf > raw:
+            raw = raw_vf
+            res["vf_wait"] = True
     res["overdue"] = raw < 0 and not fut
     t = max(1.0, raw)                               # 기준일 당일 PO는 이미 입력된 것으로 보고 다음 날부터 예측
 
