@@ -3698,7 +3698,12 @@ def render_partner(ctx, auth, when_txt):
         sim, ev = ctx["calc"][it.name]
         so = sim["stockout"]
         inb = [x for x in it.inbound_detail if x["ordered"] and x["arrival"] >= base]
-        rows.append({"상품군": ctx["item_group"].get(it.name, ""), "품목": disp(it.name), "평택 재고": int(it.main),
+        tot = it.main + (0 if it.is_milkrun else it.vf)
+        cover = tot / it.adu if it.adu > 0 else None
+        over = ""
+        if ev["tier"] == 4.5 and tot > 0:                # 대시보드 '과재고' 판정과 같은 기준
+            over = f"🟣 과재고 ({cover:,.0f}일분)" if cover is not None else "🟣 과재고 (출고 없음)"
+        rows.append({"상태": over, "상품군": ctx["item_group"].get(it.name, ""), "품목": disp(it.name), "평택 재고": int(it.main),
                      "VF 재고": None if it.is_milkrun else int(it.vf),
                      "입고 예정": ", ".join(f"{x['arrival']:%m/%d} {x['qty']:,.0f}" for x in inb[:4]) or "-",
                      "평택 결품 예정일": (base + timedelta(days=so)) if so is not None else None})
@@ -3706,16 +3711,19 @@ def render_partner(ctx, auth, when_txt):
     tot_main = int(df["평택 재고"].sum())
     soon = df["평택 결품 예정일"].dropna()
     soon = soon[soon <= base + timedelta(days=30)]
+    n_over = int((df["상태"] != "").sum())
     st.markdown("<div class='kpi-grid'>" + "".join(
         f"<div class='kpi'><div class='l'>{l_}</div><div class='v'>{v_}</div><div class='s'>{s_}</div></div>"
         for l_, v_, s_ in [("품목 수", f"{len(df)}개", ""), ("평택 재고 합계", f"{tot_main:,}개", "평택 본창고"),
-                           ("30일 안에 결품 예정", f"{len(soon)}개 품목", "아래 표의 '평택 결품 예정일' 참고")]) + "</div>",
+                           ("30일 안에 결품 예정", f"{len(soon)}개 품목", "아래 표의 '평택 결품 예정일' 참고"),
+                           ("과재고", f"{n_over}개 품목", "필요한 양보다 재고가 많이 쌓인 품목")]) + "</div>",
         unsafe_allow_html=True)
     st.write("")
     wide(st.dataframe, df, hide_index=True,
          column_config={"평택 재고": num_col("평택 재고"), "VF 재고": num_col("VF 재고"),
                                 "평택 결품 예정일": st.column_config.DateColumn("평택 결품 예정일", format="YYYY-MM-DD")})
-    st.caption("평택 결품 예정일 = 지금 재고와 확정된 입고·출고 일정대로 갔을 때 평택 재고가 바닥나는 날 (예상치).")
+    st.caption("평택 결품 예정일 = 지금 재고와 확정된 입고·출고 일정대로 갔을 때 평택 재고가 바닥나는 날 (예상치). "
+               "과재고 = 지금 재고가 다음 입고 때까지 + 한 번 발주분 기간보다 훨씬 많은 품목 (N일분 = 지금 재고로 버티는 날 수).")
 
 
 def main():
@@ -4065,6 +4073,13 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
         if 1 <= n_out <= 2 and n_po <= 2 and not any(d_ > base for d_ in pd_) and not it.plan:
             ev = dict(ev, tier=5, sporadic=True, d_pol=None, deadline=None, rec_date=None, rec_qty=0, gap="", dip="",
                       status=f"⚪ 간헐 출고 (최근 4주 {n_out}회 출고) · 평균 판매로 예측하지 않아 결품·발주 경고 안 함")
+        # 과재고 (일반 품목): 지금 재고가 '리드타임 + 발주량 산정 기간'(최소 과재고 기준일) 판매분을 넘으면
+        if ev["tier"] == 4 and it.policy != "mto" and it.adu > 0 and not ev.get("sporadic"):
+            tot_ = it.main + (0 if it.is_milkrun else it.vf)
+            thr_ = max(int(over_days), int(it.lt) + int(target_days))
+            if tot_ / it.adu > thr_:
+                ev = dict(ev, tier=4.5, status=f"🟣 과재고 · 재고 {tot_ / it.adu:,.0f}일분 (기준 {thr_}일 = 리드타임 {it.lt}일 + "
+                                               f"발주량 산정 {int(target_days)}일) · 초과 {tot_ - it.adu * thr_:,.0f}개")
         calc[it.name] = (sim, ev)
 
     set_short_names({i.name for i in items} | {f["name"] for f in fcs})
