@@ -41,12 +41,89 @@ import html
 import math
 import re
 import statistics
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import plotly.graph_objects as go
-import streamlit as st
+import streamlit as _st_real
+
+# ── 화면 없이 계산만 하는 모드 (거래처 화면용)
+# 거래처 화면도 같은 계산 코드를 돌리되, 그동안의 st.* 출력은 브라우저로 한 글자도 보내지 않는다.
+# 세션마다 스레드가 따로라서 thread-local 플래그로 그 세션만 조용히 만든다 (다른 사용자 화면에는 영향 없음).
+_SILENT = threading.local()
+
+
+class _Null:
+    """조용한 모드에서 st.* 출력 대신 쓰는 빈 객체. 위젯은 기본값을 돌려준다."""
+    def __getattr__(self, n):
+        return _silent_attr(n)
+
+    def __call__(self, *a, **k):
+        return _Null()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def __iter__(self):
+        return iter(())
+
+    def __bool__(self):
+        return False
+
+
+def _w_number(label, min_value=None, max_value=None, value="min", *a, **k):
+    return (min_value or 0) if value == "min" else value
+
+
+def _w_value(default):
+    def f(label=None, value=default, *a, **k):
+        return value
+    return f
+
+
+def _w_select(label, options, index=0, *a, **k):
+    options = list(options)
+    return options[index] if options and index is not None else None
+
+
+def _silent_attr(n):
+    w = {"number_input": _w_number,
+         "slider": lambda label, min_value=None, max_value=None, value=None, *a, **k: value if value is not None else min_value,
+         "checkbox": _w_value(False), "toggle": _w_value(False), "text_input": _w_value(""),
+         "date_input": _w_value(None), "selectbox": _w_select, "radio": _w_select,
+         "multiselect": lambda label, options, default=None, *a, **k: list(default or []),
+         "data_editor": lambda data, *a, **k: data, "button": lambda *a, **k: False,
+         "download_button": lambda *a, **k: False, "file_uploader": lambda *a, **k: None,
+         "columns": lambda spec, *a, **k: [_Null() for _ in range(spec if isinstance(spec, int) else len(spec))],
+         "tabs": lambda names, *a, **k: [_Null() for _ in names]}
+    return w.get(n) or _Null()
+
+
+_PASS = {"session_state", "secrets", "cache_data", "cache_resource", "column_config", "set_page_config"}
+
+
+class _StProxy:
+    def __getattr__(self, n):
+        if getattr(_SILENT, "on", False) and n not in _PASS:
+            return _silent_attr(n)
+        return getattr(_st_real, n)
+
+
+st = _StProxy()
+
+
+class silent_ui:
+    def __enter__(self):
+        _SILENT.on = True
+
+    def __exit__(self, *a):
+        _SILENT.on = False
+        return False
 
 KST = timezone(timedelta(hours=9))
 HORIZON = 180          # 시뮬레이션 기간(일). 리드타임(최대 120일) 이후까지 볼 수 있어야 함
@@ -1516,7 +1593,8 @@ TIER_BADGE = {0: "🔴 결품 불가피", 1: "🔴 오늘 발주", 1.5: "🟠 �
               4: "🟢 여유", 4.5: "🟣 과재고", 5: "⚪ 출고없음"}
 SUPPLY_BADGE = {1: "🔴 공급 요청", 2: "🟠 공급 요청 임박", 3: "🟡 공급 요청 준비"}
 
-toggle = getattr(st, "toggle", st.checkbox)
+def toggle(*a, **k):
+    return getattr(st, "toggle", st.checkbox)(*a, **k)
 
 
 def badge(ev) -> str:
@@ -3342,13 +3420,7 @@ def build_notes(ctx):
             notes.append(f"매입 품명을 유사 이름으로 연결: {'; '.join(fz)}")
     pol = [f"{g}: {p['note']}" for g, p in GROUP_POLICY.items()]
     notes.append("상품군별 공급 방식 적용 → " + " / ".join(pol))
-    if wb.get("ignored"):
-        notes.append(f"월 시트가 아니어서 계산에 쓰지 않은 시트 {len(wb['ignored'])}개: {', '.join(wb['ignored'])}")
-    old = [s["name"] for s in sheets if s.get("has_data", True) and s["missing"] and s["name"] != ctx["latest"]]
-    if old:
-        notes.append(f"지난 달 시트 {', '.join(old)}에는 납품 MOQ·VF재고·평택재고 칸이 없어 출고 이력만 읽었습니다 "
-                     f"(재고·MOQ는 '{ctx['latest']}' 시트 기준).")
-    empty = [s["name"] for s in sheets if not s.get("has_data", True) and re.fullmatch(r"\s*\d{1,2}\s*월\s*", s["name"])]
+    empty = [s["name"] for s in sheets if not s.get("has_data", True)]
     if empty:
         notes.append(f"재고·출고가 비어 있는 시트 {', '.join(empty)}는 아직 작성 전으로 보고 건너뛰었습니다. "
                      f"재고는 '{ctx['latest']}' 시트 기준입니다.")
@@ -3410,19 +3482,247 @@ def build_notes(ctx):
 
 
 # ─────────────────────────────── 메인 ───────────────────────────────
+# ─────────────────────────────── 접속 권한 · 공용 파일 저장 ───────────────────────────────
+# Streamlit 앱 Settings → Secrets 에 아래처럼 넣으면 로그인 화면이 켜집니다. (없으면 예전처럼 누구나 파일 업로드)
+#   [access]
+#   admin_password = "..."     # 파일 업로드 + 전체 화면 (마스터 PC)
+#   staff_password = "..."     # 전체 화면 보기만
+#   [[access.partners]]
+#   name = "장작 공장"
+#   password = "..."
+#   groups = ["장작"]          # 이 상품군 재고 수량만 보임 (빼거나 ["전체"]면 전 품목 수량)
+#   [storage]
+#   github_token = "github_pat_..."              # 비공개 저장소 하나에만 Contents 읽기/쓰기 권한
+#   repo = "jungsikkim-star/inventory-data"      # 반드시 비공개(Private) 저장소
+#   path = "latest.xlsx"
+def _secret(section):
+    try:
+        v = st.secrets.get(section)
+        return dict(v) if v else {}
+    except Exception:
+        return {}
+
+
+def access_cfg() -> dict:
+    a = _secret("access")
+    parts = []
+    for p in a.get("partners", []) or []:
+        p = dict(p)
+        if p.get("password"):
+            gs = [str(g) for g in (p.get("groups") or [])]
+            parts.append(dict(name=str(p.get("name") or "거래처"), password=str(p["password"]),
+                              groups=[] if (not gs or "전체" in gs) else gs))     # [] = 전 품목
+    return dict(admin=str(a.get("admin_password") or ""), staff=str(a.get("staff_password") or ""), partners=parts,
+                on=bool(a.get("admin_password") or a.get("staff_password") or parts))
+
+
+def login_gate(cfg) -> dict | None:
+    """로그인 안 됐으면 로그인 화면을 그리고 None. 됐으면 {'role': admin|staff|partner, ...}."""
+    import hmac
+    import time
+    ss = st.session_state
+    if ss.get("auth"):
+        return ss["auth"]
+    st.markdown("<div class='app-title'>쿠팡 VF · 평택 재고 대시보드</div>", unsafe_allow_html=True)
+    c = st.columns([1, 1.2, 1])[1]
+    with c:
+        lock = ss.get("auth_lock_until", 0) - time.time()
+        with st.form("login"):
+            pw = st.text_input("비밀번호", type="password")
+            ok = st.form_submit_button("들어가기", use_container_width=True)
+        if lock > 0:
+            st.error(f"비밀번호를 여러 번 틀려서 {int(lock) + 1}초 뒤에 다시 시도할 수 있어요.")
+            return None
+        if ok:
+            eq = lambda a, b: bool(a) and hmac.compare_digest(a.encode(), b.encode())
+            auth = None
+            if eq(cfg["admin"], pw):
+                auth = dict(role="admin", name="관리자")
+            elif eq(cfg["staff"], pw):
+                auth = dict(role="staff", name="직원")
+            else:
+                p = next((p for p in cfg["partners"] if eq(p["password"], pw)), None)
+                if p:
+                    auth = dict(role="partner", name=p["name"], groups=p["groups"])
+            if auth:
+                ss["auth"], ss["auth_fail"] = auth, 0
+                st.rerun()
+            ss["auth_fail"] = ss.get("auth_fail", 0) + 1
+            if ss["auth_fail"] >= 5:
+                ss["auth_lock_until"], ss["auth_fail"] = time.time() + 60, 0
+            st.error("비밀번호가 맞지 않아요.")
+    return None
+
+
+def _gh(cfg):
+    import requests
+    h = {"Authorization": f"Bearer {cfg['github_token']}", "X-GitHub-Api-Version": "2022-11-28"}
+    base = f"https://api.github.com/repos/{cfg['repo']}"
+    return requests, h, base
+
+
+def storage_cfg() -> dict:
+    s = _secret("storage")
+    if s.get("github_token") and s.get("repo"):
+        return dict(github_token=str(s["github_token"]), repo=str(s["repo"]).strip(),
+                    path=str(s.get("path") or "latest.xlsx").strip("/"), branch=str(s.get("branch") or "main"))
+    return {}
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def stored_meta(cfg_key: tuple) -> dict:
+    """저장된 파일의 sha·올린 시각·파일명 (2분마다 새로 확인)."""
+    cfg = dict(zip(("github_token", "repo", "path", "branch"), cfg_key))
+    requests, h, base = _gh(cfg)
+    r = requests.get(f"{base}/contents/{cfg['path']}", params={"ref": cfg["branch"]}, headers=h, timeout=20)
+    if r.status_code == 404:
+        return {}
+    r.raise_for_status()
+    meta = dict(sha=r.json()["sha"])
+    c = requests.get(f"{base}/commits", params={"path": cfg["path"], "per_page": 1, "sha": cfg["branch"]}, headers=h, timeout=20)
+    if c.ok and c.json():
+        msg = c.json()[0]["commit"]["message"]
+        meta["when"] = c.json()[0]["commit"]["committer"]["date"]
+        meta["name"] = msg.split("|", 1)[1].strip() if "|" in msg else msg
+    return meta
+
+
+@st.cache_data(max_entries=3, show_spinner="공유된 최신 파일 불러오는 중…")
+def stored_bytes(cfg_key: tuple, sha: str) -> bytes:
+    cfg = dict(zip(("github_token", "repo", "path", "branch"), cfg_key))
+    requests, h, base = _gh(cfg)
+    r = requests.get(f"{base}/git/blobs/{sha}", headers={**h, "Accept": "application/vnd.github.raw"}, timeout=60)
+    r.raise_for_status()
+    return r.content
+
+
+def store_put(cfg: dict, data: bytes, fname: str) -> None:
+    import base64
+    requests, h, base = _gh(cfg)
+    cur = requests.get(f"{base}/contents/{cfg['path']}", params={"ref": cfg["branch"]}, headers=h, timeout=20)
+    body = dict(message=f"업로드 {datetime.now(KST):%Y-%m-%d %H:%M} | {fname}", branch=cfg["branch"],
+                content=base64.b64encode(data).decode())
+    if cur.status_code == 200:
+        body["sha"] = cur.json()["sha"]
+    r = requests.put(f"{base}/contents/{cfg['path']}", json=body, headers=h, timeout=120)
+    if not r.ok:
+        raise RuntimeError(f"GitHub 저장 실패 ({r.status_code}): {r.text[:200]}")
+    stored_meta.clear()
+
+
+def render_partner(ctx, auth, when_txt):
+    """거래처 화면: 재고 '수량'만 (groups가 있으면 그 상품군만). 금액·단가·매출은 계산만 하고 화면에 보내지 않음."""
+    groups = set(auth.get("groups") or [])
+    base = ctx["base"]
+    its = [i for i in ctx["items"] if not groups or ctx["item_group"].get(i.name) in groups]
+    order = {g: k for k, g in enumerate(st.session_state.get("_group_order") or [])}
+    st.markdown(f"<div class='app-title'>재고 현황 · {html.escape(auth['name'])}</div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='kicker'>재고 기준일 {base:%Y-%m-%d}" + (f" · 업데이트 {when_txt}" if when_txt else "")
+                + f" · {' · '.join(sorted(groups)) if groups else '전체 품목'}</div>", unsafe_allow_html=True)
+    if not its:
+        st.info("볼 수 있는 품목이 아직 없어요.")
+        return
+    rows = []
+    for it in sorted(its, key=lambda i: (order.get(ctx["item_group"].get(i.name), 99), i.name)):
+        sim, ev = ctx["calc"][it.name]
+        so = sim["stockout"]
+        inb = [x for x in it.inbound_detail if x["ordered"] and x["arrival"] >= base]
+        rows.append({"상품군": ctx["item_group"].get(it.name, ""), "품목": disp(it.name), "평택 재고": int(it.main),
+                     "VF 재고": None if it.is_milkrun else int(it.vf),
+                     "입고 예정": ", ".join(f"{x['arrival']:%m/%d} {x['qty']:,.0f}" for x in inb[:4]) or "-",
+                     "평택 결품 예정일": (base + timedelta(days=so)) if so is not None else None})
+    df = pd.DataFrame(rows)
+    tot_main = int(df["평택 재고"].sum())
+    soon = df["평택 결품 예정일"].dropna()
+    soon = soon[soon <= base + timedelta(days=30)]
+    st.markdown("<div class='kpi-grid'>" + "".join(
+        f"<div class='kpi'><div class='l'>{l_}</div><div class='v'>{v_}</div><div class='s'>{s_}</div></div>"
+        for l_, v_, s_ in [("품목 수", f"{len(df)}개", ""), ("평택 재고 합계", f"{tot_main:,}개", "평택 본창고"),
+                           ("30일 안에 결품 예정", f"{len(soon)}개 품목", "아래 표의 '평택 결품 예정일' 참고")]) + "</div>",
+        unsafe_allow_html=True)
+    st.write("")
+    wide(st.dataframe, df, hide_index=True,
+         column_config={"평택 재고": num_col("평택 재고"), "VF 재고": num_col("VF 재고"),
+                                "평택 결품 예정일": st.column_config.DateColumn("평택 결품 예정일", format="YYYY-MM-DD")})
+    st.caption("평택 결품 예정일 = 지금 재고와 확정된 입고·출고 일정대로 갔을 때 평택 재고가 바닥나는 날 (예상치).")
+
+
 def main():
     st.set_page_config(layout="wide", page_title="쿠팡 VF & 평택 발주·매출 대시보드", page_icon="📦")
     st.markdown(CSS, unsafe_allow_html=True)
 
-    # ── 사이드바: 기본
-    st.sidebar.markdown("### 📁 데이터")
-    up = st.sidebar.file_uploader("통합 마스터 엑셀 (.xlsx)", type=["xlsx"], label_visibility="collapsed")
-    st.markdown("<div class='app-title'>쿠팡 VF · 평택 발주 · 매출 대시보드</div>", unsafe_allow_html=True)
-    if not up:
+    acfg = access_cfg()
+    auth = None
+    if acfg["on"]:
+        auth = login_gate(acfg)
+        if not auth:
+            return
+    role = auth["role"] if auth else "open"          # open = 비밀번호 설정 전 (예전처럼 각자 업로드)
+    scfg = storage_cfg()
+    skey = tuple(scfg.values()) if scfg else None
+    raw_bytes, fname, when_txt = None, None, ""
+
+    if role != "partner":
+        st.sidebar.markdown("### 📁 데이터")
+    if role in ("admin", "open"):
+        up = st.sidebar.file_uploader("통합 마스터 엑셀 (.xlsx)", type=["xlsx"], label_visibility="collapsed")
+        if up:
+            raw_bytes, fname = up.getvalue(), up.name
+            if role == "admin" and scfg:
+                h_ = hashlib.md5(raw_bytes).hexdigest()
+                if st.session_state.get("_saved_sha") != h_:
+                    try:
+                        store_put(scfg, raw_bytes, up.name)
+                        st.session_state["_saved_sha"] = h_
+                        st.sidebar.success("저장했어요. 이제 모두에게 이 파일이 보여요.")
+                    except Exception as e:
+                        st.sidebar.error(f"공유 저장에 실패했어요 (이 화면에서만 보여요): {e}")
+                else:
+                    st.sidebar.caption("✅ 공유 저장 완료")
+            elif role == "admin":
+                st.sidebar.warning("[storage] 설정이 없어 이 화면에서만 보여요.")
+    if raw_bytes is None and scfg:
+        try:
+            meta = stored_meta(skey)
+            if meta:
+                raw_bytes, fname = stored_bytes(skey, meta["sha"]), meta.get("name") or "공유 파일"
+                if meta.get("when"):
+                    w_ = datetime.fromisoformat(meta["when"].replace("Z", "+00:00")).astimezone(KST)
+                    when_txt = f"{w_:%m/%d %H:%M}"
+        except Exception as e:
+            st.error(f"공유된 파일을 불러오지 못했어요: {e}")
+    if auth:
+        if role != "partner":
+            st.sidebar.caption(f"👤 {auth['name']}" + (f" · 공유 파일 {when_txt} 업데이트" if when_txt else ""))
+            if st.sidebar.button("로그아웃", key="logout"):
+                st.session_state.pop("auth", None)
+                st.rerun()
+    if raw_bytes is None:
+        st.markdown("<div class='app-title'>쿠팡 VF · 평택 발주 · 매출 대시보드</div>", unsafe_allow_html=True)
         st.info("👈 왼쪽 사이드바에서 통합 마스터 엑셀을 업로드해 주세요. "
-                "('쿠팡PO' 이력 탭 + 월별 재고 시트, 선택적으로 '목표' 시트)")
+                "('쿠팡PO' 이력 탭 + 월별 재고 시트, 선택적으로 '목표' 시트)" if role in ("admin", "open")
+                else "아직 공유된 파일이 없어요. 관리자가 업로드하면 여기에 보여요.")
         return
-    raw_bytes = up.getvalue()
+
+    if role == "partner":
+        with silent_ui():                # 계산만 하고, 이 동안의 화면 출력은 하나도 보내지 않음
+            try:
+                ctx = _dashboard(raw_bytes, fname, render=False)
+            except Exception:
+                ctx = None
+        if not ctx:
+            st.error("데이터를 불러오지 못했어요. 담당자에게 알려 주세요.")
+            return
+        render_partner(ctx, auth, when_txt)
+        if st.button("로그아웃", key="logout_p"):
+            st.session_state.pop("auth", None)
+            st.rerun()
+        return
+    st.markdown("<div class='app-title'>쿠팡 VF · 평택 발주 · 매출 대시보드</div>", unsafe_allow_html=True)
+    _dashboard(raw_bytes, fname)
+
+
+def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
     sig = hashlib.md5(raw_bytes).hexdigest()[:8]
     try:
         wb = load_workbook(raw_bytes, PARSER_VERSION)
@@ -3432,21 +3732,14 @@ def main():
         return
     sheets = [s for s in wb["sheets"] if s["rows"]]
     po_recs = [r for p in wb["po"] for r in p["rows"]]
-    # 월 시트('9월' 등)가 아닌 예전 메모·정산 탭은 계산에 안 쓰므로 경고 대신 '데이터 점검'에만 남긴다
-    is_month = lambda nm: re.fullmatch(r"\s*\d{1,2}\s*월\s*", str(nm)) is not None
-    skip_warn = [x for x in wb["skipped"] if is_month(x.split(":", 1)[0])]
-    if skip_warn:
-        st.warning("형식을 인식하지 못해 건너뛴 시트 → " + " / ".join(skip_warn))
+    if wb["skipped"]:
+        st.warning("형식을 인식하지 못해 건너뛴 시트 → " + " / ".join(wb["skipped"]))
     if not sheets:
         st.error("품목 행을 찾지 못했습니다. 헤더에 '품명' 컬럼이 있는지 확인해 주세요.")
         return
-    # 재고·MOQ는 최신 월 시트 값만 쓰므로, 지난 달 시트(출고 이력만 있는 7·8월 등)에 재고 칸이 없는 건 정상
-    _latest_data = data_sheets(sheets)[-1]
-    bad = [f"{s['name']}: {', '.join(s['missing'])}" for s in [_latest_data] if s["missing"]]
+    bad = [f"{s['name']}: {', '.join(s['missing'])}" for s in sheets if s["missing"]]
     if bad:
-        st.warning("최신 월 시트에서 일부 컬럼을 인식하지 못했습니다 (해당 값은 0으로 처리) → " + " / ".join(bad))
-    wb["ignored"] = ([x.split(":", 1)[0] for x in wb["skipped"] if not is_month(x.split(":", 1)[0])]
-                     + [s["name"] for s in sheets if not s.get("has_data", True) and not is_month(s["name"])])
+        st.warning("일부 컬럼을 인식하지 못했습니다 (해당 값은 0으로 처리) → " + " / ".join(bad))
     snaps = [s["snapshot"] for s in sheets if s["snapshot"]]
     snapshot = max(snaps) if snaps else None
 
@@ -3490,7 +3783,7 @@ def main():
         po_weekend = st.checkbox("토·일 예측 PO는 월요일로", True)
 
     stale = (today_kst() - base).days
-    st.markdown(f"<div class='kicker'>재고 기준일 {base:%Y-%m-%d} · 파일 {up.name} · PO {len(po_recs):,}행"
+    st.markdown(f"<div class='kicker'>재고 기준일 {base:%Y-%m-%d} · 파일 {fname} · PO {len(po_recs):,}행"
                 + (f" · 마지막 PO {max(r['date'] for r in po_recs):%m/%d}" if po_recs else "") + "</div>",
                 unsafe_allow_html=True)
 
@@ -3711,6 +4004,8 @@ def main():
                excluded=excluded, latest=latest, purchases=pur, pmatch=pmatch, unit_cost=unit_cost,
                pur_conf=pur_conf, pur_dup=pur_dup)
     ctx["inv_df"] = inventory_table(ctx)
+    if not render:
+        return ctx
 
     unmatched = [p for p in po_names if p not in mapping]
     fuzzy = [p for p, v in auto.items() if v[1].startswith("유사") and mapping.get(p) == v[0]]
@@ -3758,6 +4053,7 @@ def main():
             st.write("**발주→입고 실적 리드타임 (품목군별 중앙값)**")
             wide(st.dataframe, pd.DataFrame([{"품목군": g, "중앙값(일)": v["median"], "표본수": v["n"], "정확한 날짜 쌍": v["n_exact"]}
                                              for g, v in lt_est.items()]), hide_index=True)
+    return ctx
 
 
 if __name__ == "__main__":
