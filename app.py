@@ -758,7 +758,27 @@ def load_fx(key: str):
     return df, msgs + errs, ""
 
 
-PARSER_VERSION = 15     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
+
+# 1회 PO 기본 수량 (쿠팡이 이 단위·배수로 PO를 냄). 품명에 키 문자열이 들어 있으면 적용.
+# 엑셀에 'PO단위' 시트 [품명 | 1회 PO 수량]를 만들면 그 값이 우선합니다.
+DEFAULT_PO_UNIT = {"장작, 10kg": 518, "장작, 20kg": 360}
+
+
+def parse_po_unit_sheet(raw: pd.DataFrame) -> dict:
+    hr = next((r for r in range(min(10, raw.shape[0]))
+               if any("품명" in clean_txt(x) for x in raw.iloc[r].tolist())), 0)
+    hdr = [clean_txt(x) for x in raw.iloc[hr].tolist()]
+    c_nm = next((i for i, h in enumerate(hdr) if "품명" in h), 0)
+    c_q = next((i for i, h in enumerate(hdr) if any(k in h for k in ("수량", "단위", "PO"))), 1)
+    out = {}
+    for r in range(hr + 1, raw.shape[0]):
+        nm, q = raw.iloc[r, c_nm], to_num(raw.iloc[r, c_q]) if c_q < raw.shape[1] else None
+        if clean_txt(nm) and q and q > 0:
+            out[re.sub(r"\s+", " ", str(nm)).strip()] = float(q)
+    return out
+
+
+PARSER_VERSION = 16     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
 
 
 @st.cache_data(show_spinner="엑셀 분석 중...")
@@ -766,7 +786,7 @@ def load_workbook(file_bytes: bytes, parser_version: int = PARSER_VERSION) -> di
     """월별 재고 시트와 쿠팡 PO 이력 시트를 나눠 읽는다. 형식이 맞지 않는 시트는 건너뛰고 이유를 남긴다."""
     import io
     xl = pd.ExcelFile(io.BytesIO(file_bytes))
-    sheets, po, skipped, targets, manual, purchases, imports, ignored = [], [], [], {}, [], [], [], []
+    sheets, po, skipped, targets, manual, purchases, imports, ignored, po_unit = [], [], [], {}, [], [], [], [], {}
     try:                                # 숨김 시트(참고·백업용)는 읽지 않음
         import openpyxl
         _wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True)
@@ -782,6 +802,8 @@ def load_workbook(file_bytes: bytes, parser_version: int = PARSER_VERSION) -> di
         try:
             if is_import_sheet(raw, s):
                 imports.append(parse_import_sheet(raw, s))
+            elif "PO단위" in s.replace(" ", "") or "1회PO" in s.replace(" ", ""):
+                po_unit.update(parse_po_unit_sheet(raw))
             elif "기타매출" in s or "매출입력" in s:
                 manual += parse_manual_sales(raw, today_kst().year)
             elif is_purchase_sheet(raw, s):
@@ -800,7 +822,7 @@ def load_workbook(file_bytes: bytes, parser_version: int = PARSER_VERSION) -> di
         except Exception as e:          # 메모 탭 등 형식이 다른 시트 때문에 전체가 멈추지 않도록
             skipped.append(f"{s}: {e}")
     return dict(sheets=sheets, po=po, skipped=skipped, targets=targets, manual=manual, purchases=purchases, imports=imports,
-                ignored=ignored)
+                ignored=ignored, po_unit=po_unit)
 
 
 def as_date(v):
@@ -1316,6 +1338,10 @@ def forecast_po(name: str, recs: list, base: date, end: date, item, cfg: dict) -
 
     q_hist = [q for _, q in (past or pos)][-cfg["q_n"]:]
     Q = float(statistics.median(q_hist))
+    unit = (cfg.get("po_unit") or {}).get(item.name) if item is not None else None
+    if unit:                                         # 1회 PO 기본 수량이 정해진 품목 (많이 팔릴 땐 쿠팡이 배수로 냄 → 간격이 짧아지는 걸로 반영)
+        Q = float(unit)
+        res["unit"] = unit
     res["Q"], res["q_hist"] = Q, q_hist
 
     use_sheet = cfg["mode"] == "sheet" and item is not None and not item.is_milkrun
@@ -1381,11 +1407,15 @@ def forecast_po(name: str, recs: list, base: date, end: date, item, cfg: dict) -
         res["start_stock"] = stock
         inb = sorted((d, q) for d, q, _ in item.inbound)
         ii = 0
-        for e in sorted((e for e in res["events"] if e["kind"] != "실적"), key=lambda e: (e["date"], e["kind"] == "예측")):
+        for e in sorted((e for e in res["events"] if e["kind"] != "실적" or e["date"] == base),
+                        key=lambda e: (e["date"], e["kind"] == "예측")):
             while ii < len(inb) and inb[ii][0] <= e["date"]:
                 stock += inb[ii][1]
                 ii += 1
             avail = max(stock, 0.0)
+            if e["kind"] == "실적":          # 기준일 당일 PO: 재고(전날 마감)에서 오늘 빠져나감
+                stock -= e["demand"]
+                continue
             if e["kind"] == "확정":         # 이미 받은 PO는 매출에 그대로 넣고, 재고가 모자라면 '납품 위험'으로만 표시
                 e["risk"] = max(0.0, e["demand"] - avail)
                 stock -= e["demand"]        # 모자란 만큼은 이후 입고분에서 먼저 메워야 하는 것으로 봄
@@ -3428,9 +3458,10 @@ def build_notes(ctx):
         notes.append(f"[{p['name']}] 매입 {len(p['rows'])}행 인식" + (f", 날짜·수량·금액을 못 읽은 행 {p['bad']}개 제외" if p["bad"] else ""))
         for m_ in p.get("mismatch", []):
             notes.append(f"⚠️ [{p['name']}] 매입합계가 수량 × 단가와 달라서 수량 × 단가로 계산했어요 → {m_}. 엑셀 값을 확인해 주세요.")
-        fut = [r for r in p["rows"] if r["date"] > base]
+        fut = [r for r in p["rows"] if r["date"] >= base]
         if fut:
-            notes.append(f"[{p['name']}] 기준일({base:%m/%d}) 이후 날짜 {len(fut)}행은 입고 확정 수량으로 봅니다 "
+            notes.append(f"[{p['name']}] 기준일({base:%m/%d}) 당일·이후 날짜 {len(fut)}행은 아직 평택 재고 숫자에 안 들어간 "
+                         "입고 확정 수량으로 봅니다 "
                          f"({min(r['date'] for r in fut):%m/%d}~). 매입액·평균단가에 포함됩니다.")
     pc, pdup = ctx.get("pur_conf") or {}, ctx.get("pur_dup") or []
     if pc:
@@ -4066,7 +4097,7 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
     # (월 시트 입고 스케줄에 같은 수량이 ±14일 안에 이미 있으면 중복이라 건너뜀)
     pur_conf, pur_dup = {}, []
     for r in pur:
-        if r["item"] and r["date"] > base and r["qty"] > 0:
+        if r["item"] and r["date"] >= base and r["qty"] > 0:      # 기준일 당일 입고분도 (재고 숫자에 아직 안 들어갔다고 보고) 반영
             it_ = next((i for i in items if i.name == r["item"]), None)
             if it_ is None:
                 continue
@@ -4091,6 +4122,17 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
     po_cfg = dict(mode="sheet" if po_mode_label.startswith("VF") else "po", win_sheet=int(po_win_sheet),
                   win_po=int(po_win_po), q_n=int(po_q_n), mult=po_mult_pct / 100, cap=po_cap,
                   weekend=po_weekend, entered=entered)
+    _pu = {}
+    for it in items:                                 # 코드 기본값 → 엑셀 'PO단위' 시트 순으로 덮어씀
+        for k_, v_ in DEFAULT_PO_UNIT.items():
+            if k_ in it.name:
+                _pu[it.name] = v_
+    if wb.get("po_unit"):
+        _m = auto_match(list(wb["po_unit"]), [i.name for i in items], exclusive=False)
+        for k_, v_ in wb["po_unit"].items():
+            if _m.get(k_, (None,))[0]:
+                _pu[_m[k_][0]] = v_
+    po_cfg["po_unit"] = _pu
     fcs = forecast_all(po_recs, items, mapping, base, horizon_end, po_cfg) if po_recs else []
     for f in fcs:
         f["group"] = group_of(f["name"], rules)
@@ -4164,7 +4206,8 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
         if f["item"] is not None and f["item"].is_milkrun:
             d_ = sched.setdefault(f["item"].name, {})
             for e in f["events"]:
-                if e["kind"] in ("확정", "예측") and e["date"] > base:
+                # 재고 숫자는 '전날 마감' 기준 → 기준일 당일 PO(실적으로 잡힌 것 포함)도 오늘 평택에서 나가는 걸로 계산
+                if (e["kind"] in ("확정", "예측") and e["date"] > base) or (e["date"] == base and e["kind"] in ("실적", "확정")):
                     d_[e["date"]] = d_.get(e["date"], 0.0) + e["demand"]
     items = [dataclasses.replace(i, po_sched=sched[i.name]) if i.name in sched else i for i in items]
     fixed, conf_d = {}, {}
@@ -4172,9 +4215,9 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
         if f["item"] is not None and not f["item"].is_milkrun:
             d_ = fixed.setdefault(f["item"].name, {})
             for e in f["events"]:
-                if e["kind"] in ("확정", "예측") and e["date"] > base:
+                if (e["kind"] in ("확정", "예측") and e["date"] > base) or (e["date"] == base and e["kind"] in ("실적", "확정")):
                     d_[e["date"]] = d_.get(e["date"], 0.0) + e["demand"]
-                    if e["kind"] == "확정":
+                    if e["kind"] != "예측":
                         conf_d.setdefault(f["item"].name, set()).add(e["date"])
     items = [dataclasses.replace(i, po_fixed=fixed[i.name], po_conf=frozenset(conf_d.get(i.name, ())))
              if fixed.get(i.name) else i for i in items]
