@@ -3693,8 +3693,18 @@ def render_partner(ctx, auth, when_txt):
     if not its:
         st.info("볼 수 있는 품목이 아직 없어요.")
         return
+    its = sorted(its, key=lambda i: (order.get(ctx["item_group"].get(i.name), 99), i.name))
+    t_stock, t_out = st.tabs(["📦 재고 현황", "📈 일일 출고"])
+    with t_stock:
+        _partner_stock(ctx, its)
+    with t_out:
+        _partner_daily(ctx, its)
+
+
+def _partner_stock(ctx, its):
+    base = ctx["base"]
     rows = []
-    for it in sorted(its, key=lambda i: (order.get(ctx["item_group"].get(i.name), 99), i.name)):
+    for it in its:
         sim, ev = ctx["calc"][it.name]
         so = sim["stockout"]
         inb = [x for x in it.inbound_detail if x["ordered"] and x["arrival"] >= base]
@@ -3724,6 +3734,76 @@ def render_partner(ctx, auth, when_txt):
                                 "평택 결품 예정일": st.column_config.DateColumn("평택 결품 예정일", format="YYYY-MM-DD")})
     st.caption("평택 결품 예정일 = 지금 재고와 확정된 입고·출고 일정대로 갔을 때 평택 재고가 바닥나는 날 (예상치). "
                "과재고 = 지금 재고가 다음 입고 때까지 + 한 번 발주분 기간보다 훨씬 많은 품목 (N일분 = 지금 재고로 버티는 날 수).")
+
+
+def _partner_daily(ctx, its):
+    """거래처용 일일 출고 (수량만). VF 품목 = VF 출고, 밀크런 품목 = 평택에서 쿠팡으로 나간 수량."""
+    import io
+    base = ctx["base"]
+    # 마지막 날짜 = VF 품목 출고가 입력된 마지막 날 (밀크런은 PO 당일에 미리 입력돼 있어 오늘 칸이 반쯤 빈 채로 보이는 걸 막음)
+    vf_its = [it for it in its if not it.is_milkrun] or its
+    last = max((d for it in vf_its for d, q in it.sales.items() if d <= base and q), default=None)
+    if last is None:
+        st.info("출고 기록이 아직 없어요.")
+        return
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        per = st.radio("기간", ["최근 7일", "최근 14일", "최근 30일", "이번 달", "지난 달"], horizontal=True,
+                       key="p_out_period", label_visibility="collapsed")
+    if per.startswith("최근"):
+        n = int(re.findall(r"\d+", per)[0])
+        start, end = last - timedelta(days=n - 1), last
+    elif per == "이번 달":
+        start, end = last.replace(day=1), last
+    else:
+        end = last.replace(day=1) - timedelta(days=1)
+        start = end.replace(day=1)
+    days = [start + timedelta(days=k) for k in range((end - start).days + 1)]
+    wd = "월화수목금토일"
+    col = {d: f"{d:%m/%d}({wd[d.weekday()]})" for d in days}
+    rows = []
+    for it in its:
+        v = {d: it.sales.get(d, 0.0) for d in days}
+        tot = sum(v.values())
+        rows.append({"상품군": ctx["item_group"].get(it.name, ""), "품목": disp(it.name),
+                     "구분": "밀크런" if it.is_milkrun else "VF", "합계": tot, "일평균": round(tot / len(days), 1),
+                     **{col[d]: v[d] for d in reversed(days)}})       # 최근 날짜가 왼쪽
+    df = pd.DataFrame(rows)
+    df = df[df["합계"] > 0].reset_index(drop=True) if st.session_state.get("p_out_hide0", True) else df
+    with c2:
+        toggle("출고 없는 품목 숨기기", True, key="p_out_hide0")
+    st.markdown(f"<div class='kicker'>{start:%Y-%m-%d} ~ {end:%Y-%m-%d} · {len(days)}일 · 마지막 출고 입력일 {last:%m/%d}</div>",
+                unsafe_allow_html=True)
+    if df.empty:
+        st.info("이 기간에는 출고가 없어요.")
+        return
+    tot_row = {"상품군": "", "품목": "합계", "구분": "", **{c: df[c].sum() for c in df.columns if c not in ("상품군", "품목", "구분")}}
+    tot_row["일평균"] = round(tot_row["합계"] / len(days), 1)
+    show = pd.concat([df, pd.DataFrame([tot_row])], ignore_index=True)
+    num = [c for c in show.columns if c not in ("상품군", "품목", "구분", "일평균")]
+    wide(st.dataframe, show, hide_index=True, total_row=True,
+         column_config={**{c: num_col(c) for c in num},
+                        "일평균": st.column_config.NumberColumn("일평균", format="%.1f")})
+
+    # 추이 그래프
+    top = df.sort_values("합계", ascending=False)["품목"].tolist()
+    pick = st.multiselect("그래프로 볼 품목", top, default=top[:5], key="p_out_pick")
+    if pick:
+        fig = go.Figure()
+        xs = [d for d in days]
+        for i, nm in enumerate(pick):
+            r = df[df["품목"] == nm].iloc[0]
+            fig.add_trace(go.Scatter(x=xs, y=[r[col[d]] for d in xs], name=nm, mode="lines+markers",
+                                     line=dict(width=2, color=GROUP_COLORS[i % len(GROUP_COLORS)]),
+                                     hovertemplate=f"{html.escape(nm)}<br>%{{x|%m/%d}} %{{y:,.0f}}개<extra></extra>"))
+        fig.update_xaxes(tickformat="%m/%d")
+        wide(st.plotly_chart, style_fig(fig, height=360))
+
+    buf = io.BytesIO()
+    show.to_excel(buf, index=False, sheet_name="일일출고")
+    st.download_button("⬇️ 엑셀로 받기", buf.getvalue(), file_name=f"일일출고_{start:%m%d}-{end:%m%d}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    st.caption("VF 품목은 쿠팡 VF에서 나간 수량, 밀크런 품목은 평택에서 쿠팡으로 보낸 수량이에요. 재고 엑셀의 일별 출고 기준.")
 
 
 def main():
