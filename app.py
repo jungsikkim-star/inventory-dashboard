@@ -758,7 +758,7 @@ def load_fx(key: str):
     return df, msgs + errs, ""
 
 
-PARSER_VERSION = 14     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
+PARSER_VERSION = 15     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
 
 
 @st.cache_data(show_spinner="엑셀 분석 중...")
@@ -766,8 +766,18 @@ def load_workbook(file_bytes: bytes, parser_version: int = PARSER_VERSION) -> di
     """월별 재고 시트와 쿠팡 PO 이력 시트를 나눠 읽는다. 형식이 맞지 않는 시트는 건너뛰고 이유를 남긴다."""
     import io
     xl = pd.ExcelFile(io.BytesIO(file_bytes))
-    sheets, po, skipped, targets, manual, purchases, imports = [], [], [], {}, [], [], []
+    sheets, po, skipped, targets, manual, purchases, imports, ignored = [], [], [], {}, [], [], [], []
+    try:                                # 숨김 시트(참고·백업용)는 읽지 않음
+        import openpyxl
+        _wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True)
+        hidden = {ws.title for ws in _wb.worksheets if ws.sheet_state != "visible"}
+        _wb.close()
+    except Exception:
+        hidden = set()
     for s in xl.sheet_names:
+        if s in hidden:
+            ignored.append(f"{s} (숨김)")
+            continue
         raw = xl.parse(s, header=None)
         try:
             if is_import_sheet(raw, s):
@@ -781,10 +791,16 @@ def load_workbook(file_bytes: bytes, parser_version: int = PARSER_VERSION) -> di
             elif is_po_sheet(raw):
                 po.append(parse_po_sheet(raw, s))
             else:
-                sheets.append(parse_sheet(raw, s, today_kst().year))
+                sh = parse_sheet(raw, s, today_kst().year)
+                # 재고 컬럼(MOQ·VF·본창고)이 하나도 없고 시트 이름도 'N월'이 아니면 참고용 시트로 보고 넘어감
+                if len(sh["missing"]) >= 3 and not re.search(r"\d+\s*월", s):
+                    ignored.append(f"{s} (재고 시트 형식 아님)")
+                    continue
+                sheets.append(sh)
         except Exception as e:          # 메모 탭 등 형식이 다른 시트 때문에 전체가 멈추지 않도록
             skipped.append(f"{s}: {e}")
-    return dict(sheets=sheets, po=po, skipped=skipped, targets=targets, manual=manual, purchases=purchases, imports=imports)
+    return dict(sheets=sheets, po=po, skipped=skipped, targets=targets, manual=manual, purchases=purchases, imports=imports,
+                ignored=ignored)
 
 
 def as_date(v):
@@ -1325,6 +1341,12 @@ def forecast_po(name: str, recs: list, base: date, end: date, item, cfg: dict) -
     if r <= 0:
         res["note"] = f"최근 {W}일 PO·출고 없음 → 예측 안 함"
         return res
+    n_out = sum(1 for d, q in (item.sales.items() if item is not None else []) if base - timedelta(days=28) <= d < base and q > 0)
+    n_po60 = sum(1 for d, _ in past if (base - d).days <= 60)
+    if item is not None and not fut and not item.plan and 1 <= n_out <= 2 and n_po60 <= 2:
+        res["note"] = f"간헐 출고 (최근 4주 {n_out}회) → 평균으로 예측하지 않음"
+        res["rate"] = 0.0
+        return res
 
     gap = Q / r
     res["gap"] = gap
@@ -1605,6 +1627,8 @@ def badge(ev) -> str:
         return SUPPLY_BADGE[ev["tier"]]
     if ev.get("policy") == "mto" and ev["tier"] == 4:
         return "🟢 PO 맞춤"
+    if ev.get("sporadic"):
+        return "⚪ 간헐 출고"
     if ev["tier"] == 4 and ev["d_pol"] is None and ev.get("rec_date") is None:
         return "🟢 안정"
     return TIER_BADGE.get(ev["tier"], "")
@@ -3395,6 +3419,8 @@ def build_notes(ctx):
     base, items, sheets, wb = ctx["base"], ctx["items"], ctx["sheets"], ctx["wb"]
     po_recs, po_names, mapping = ctx["po_recs"], ctx["po_names"], ctx["mapping"]
     notes = []
+    if wb.get("ignored"):
+        notes.append("읽지 않고 넘어간 시트: " + ", ".join(wb["ignored"]))
     for p in wb.get("imports", []):
         notes.append(f"[{p['name']}] 수입원가 {len(p['rows'])}개 상품 인식"
                      + (f", 통화나 FOB 단가가 비어 빠진 상품 {len(p['bad'])}개: {', '.join(p['bad'][:8])}" if p["bad"] else ""))
@@ -3782,7 +3808,8 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
     if not sheets:
         st.error("품목 행을 찾지 못했습니다. 헤더에 '품명' 컬럼이 있는지 확인해 주세요.")
         return
-    bad = [f"{s['name']}: {', '.join(s['missing'])}" for s in sheets if s["missing"]]
+    _lat = data_sheets(sheets)[-1]["name"] if data_sheets(sheets) else None       # 재고 컬럼은 최신 월 시트만 중요
+    bad = [f"{s['name']}: {', '.join(s['missing'])}" for s in sheets if s["missing"] and s["name"] == _lat]
     if bad:
         st.warning("일부 컬럼을 인식하지 못했습니다 (해당 값은 0으로 처리) → " + " / ".join(bad))
     snaps = [s["snapshot"] for s in sheets if s["snapshot"]]
@@ -4023,9 +4050,22 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
     items = [dataclasses.replace(i, po_fixed=fixed[i.name], po_conf=frozenset(conf_d.get(i.name, ())))
              if fixed.get(i.name) else i for i in items]
     calc = {}
+    po_days = {}
+    for r in po_recs:
+        if mapping.get(r["name"]):
+            po_days.setdefault(mapping[r["name"]], set()).add(r["date"])
     for it in items:
         sim = simulate(it, base, it.adu, trig_mode, trig_value, po_mult, transfer_days)
-        calc[it.name] = (sim, evaluate(it, sim, base, it.adu, it.safety, it.lt, target_days, over_days))
+        ev = evaluate(it, sim, base, it.adu, it.safety, it.lt, target_days, over_days)
+        # 간헐 출고: 최근 4주 출고가 1~2번뿐이고, 최근 60일 쿠팡 PO도 2번 이하, 앞으로 잡힌 PO·출고 예정도 없음
+        # → 일정하게 팔리는 상품이 아니라 평균 판매량으로 결품을 예측하면 엉뚱한 경고가 나서 경고를 끔
+        n_out = sum(1 for d_, q_ in it.sales.items() if base - timedelta(days=28) <= d_ < base and q_ > 0)
+        pd_ = po_days.get(it.name, set())
+        n_po = sum(1 for d_ in pd_ if base - timedelta(days=60) <= d_ <= base)
+        if 1 <= n_out <= 2 and n_po <= 2 and not any(d_ > base for d_ in pd_) and not it.plan:
+            ev = dict(ev, tier=5, sporadic=True, d_pol=None, deadline=None, rec_date=None, rec_qty=0, gap="", dip="",
+                      status=f"⚪ 간헐 출고 (최근 4주 {n_out}회 출고) · 평균 판매로 예측하지 않아 결품·발주 경고 안 함")
+        calc[it.name] = (sim, ev)
 
     set_short_names({i.name for i in items} | {f["name"] for f in fcs})
     unit_cost = {}
