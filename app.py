@@ -3801,7 +3801,9 @@ def _partner_stock(ctx, its):
                      "다음 PO": (f"{nxt[it.name][0].strftime('%y/%m/%d' if nxt[it.name][0].year != base.year else '%m/%d')} {'확정' if nxt[it.name][1] == '확정' else '예상'} "
                                  f"{'' if nxt[it.name][1] == '확정' else '약 '}{nxt[it.name][2]:,.0f}개") if it.name in nxt else "-",
                      "입고 예정": ", ".join(f"{d_:%m/%d} {q_:,.0f}" for d_, q_ in list(inb_by.items())[:4]) or "-",
-                     "평택 결품 예정일": (base + timedelta(days=so)) if so is not None else None})
+                     "평택 결품 예정일": (base + timedelta(days=so)) if so is not None else None,
+                     "_po": nxt[it.name][0] if it.name in nxt else None,
+                     "_st": 0 if over.startswith("🟠") else (1 if over.startswith("🟣") else 2)})
     df = pd.DataFrame(rows)
     tot_main = int(df["평택 재고"].sum())
     soon = df["평택 결품 예정일"].dropna()
@@ -3814,7 +3816,24 @@ def _partner_stock(ctx, its):
                            ("과재고", f"{n_over}개 품목", "필요한 양보다 재고가 많이 쌓인 품목")]) + "</div>",
         unsafe_allow_html=True)
     st.write("")
-    wide(st.dataframe, df, hide_index=True,
+    # ── 보기 옵션: 상품군 필터 + 정렬
+    c1, c2, _ = st.columns([1.3, 1.6, 2])
+    grps = list(dict.fromkeys(df["상품군"]))
+    with c1:
+        g_sel = st.selectbox("상품군", ["전체 상품군"] + grps, key="p_stk_group") if len(grps) > 1 else "전체 상품군"
+    with c2:
+        sort_opts = {"상품군 순": None,
+                     "평택 재고 많은 순": ("평택 재고", False), "평택 재고 적은 순": ("평택 재고", True),
+                     "VF 재고 많은 순": ("VF 재고", False), "VF 재고 적은 순": ("VF 재고", True),
+                     "평택 결품 빠른 순": ("평택 결품 예정일", True), "다음 PO 빠른 순": ("_po", True),
+                     "상태 (발주 필요·과재고 먼저)": ("_st", True)}
+        srt = st.selectbox("정렬", list(sort_opts), key="p_stk_sort")
+    view = df if g_sel == "전체 상품군" else df[df["상품군"] == g_sel]
+    if sort_opts[srt]:
+        col_, asc_ = sort_opts[srt]
+        view = view.sort_values(col_, ascending=asc_, na_position="last", kind="stable")
+    view = view.drop(columns=["_po", "_st"]).reset_index(drop=True)
+    wide(st.dataframe, view, hide_index=True,
          column_config={"평택 재고": num_col("평택 재고"), "VF 재고": num_col("VF 재고"),
                                 "평택 결품 예정일": st.column_config.DateColumn("평택 결품 예정일", format="YYYY-MM-DD")})
     st.caption("다음 PO = 쿠팡에서 받은 확정 PO, 없으면 지난 PO 주기로 계산한 예상 날짜·수량 (예상은 실제와 다를 수 있어요). "
