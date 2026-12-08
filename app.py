@@ -3903,7 +3903,9 @@ def _partner_daily(ctx, its):
 
     # 추이 그래프
     top = df.sort_values("합계", ascending=False)["품목"].tolist()
-    pick = st.multiselect("그래프로 볼 품목", top, default=top[:5], key="p_out_pick")
+    # 기본 = 이 기간 출고 많은 순 상위 5개. 기간·상품군이 바뀌면 다시 상위 5개로 (예전 선택이 목록에 없어서 나는 오류도 방지)
+    pick = st.multiselect("그래프로 볼 품목 (기본: 출고 많은 순 상위 5개)", top, default=top[:5],
+                          key=f"p_out_pick_{start:%m%d}_{end:%m%d}_{len(top)}_{hashlib.md5('|'.join(top).encode()).hexdigest()[:6]}")
     if pick:
         fig = go.Figure()
         xs = [d for d in days]
