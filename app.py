@@ -4329,6 +4329,11 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
     if etc:
         alerts.append(f"상품군이 정해지지 않은 품목 {len(etc)}개 ('기타'로 집계): {', '.join(etc)} "
                       "→ '🛠️ 데이터 설정' 탭 상품군 규칙에 키워드를 추가하세요.")
+    _blank = [r for r in po_recs if not r["qty"] and r["date"] >= base - timedelta(days=7)]
+    if _blank:                           # 쿠팡PO 탭에 날짜·품명은 있는데 수량이 빈 행 → 0개로 계산되고 있음
+        alerts.append("쿠팡PO 탭에 수량이 비어 있는 PO가 있어요 (0개로 계산 중): "
+                      + ", ".join(f"{r['date']:%m/%d} {disp(mapping.get(r['name']) or r['name'])}" for r in _blank[:6])
+                      + (f" 외 {len(_blank) - 6}건" if len(_blank) > 6 else ""))
     ctx["home_alerts"] = alerts
 
     with report_slot:
