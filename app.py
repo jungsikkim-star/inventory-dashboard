@@ -778,6 +778,8 @@ def parse_po_unit_sheet(raw: pd.DataFrame) -> dict:
     return out
 
 
+MTO_ORDER_DAYS = 14          # 주방용품(PO 맞춤 생산): 평택 결품이 이 일수 안이면 '발주 필요'
+
 PARSER_VERSION = 16     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
 
 
@@ -1132,8 +1134,17 @@ def evaluate(item: Item, sim: dict, base: date, adu: float, safety: float, lt: i
     ms, n = sim["main"], len(sim["main"])
     out = sim.get("out") or [False] * n
     has_demand = adu > 0 or bool(item.plan)
-    if item.policy == "mto":                      # PO 맞춤 생산: 결품·발주 판단 없이 과재고만 본다
+    if item.policy == "mto":                      # PO 맞춤 생산: 평택 결품이 2주 안이면 '발주 필요', 아니면 과재고만 본다
         cover = (item.main + item.vf) / adu if adu > 0 else None
+        so = sim.get("stockout")
+        if has_demand and so is not None and so <= MTO_ORDER_DAYS:
+            # 권장 수량: 앞으로 2주(MTO_ORDER_DAYS) PO(확정+예상) − 지금 평택 재고(+입고 예정)
+            need_ = (sum(q for d, q in (item.po_fixed or {}).items() if base <= d <= base + timedelta(days=MTO_ORDER_DAYS))
+                     or adu * MTO_ORDER_DAYS)
+            rq = max(0.0, need_ - item.main - sum(q for _, q, *_ in item.inbound))
+            return dict(tier=2, status=f"🟠 발주 필요 · 평택 결품 {fmt_md(base, so)} (D-{so})" + (" · 오늘 결품" if so == 0 else ""),
+                        d_pol=so, d_stock=so, safety_day=None, reason="평택 결품", gap="", dip="",
+                        deadline=base + timedelta(days=so), rec_qty=round(rq), rec_date=None, policy="mto")
         if not has_demand:
             tier, status = (4.5, f"🟣 과재고 · 출고 없는데 재고 {item.main + item.vf:,.0f}개") if item.main + item.vf > 0 else (5, "💤 출고없음")
         elif cover is not None and cover > over_days:
@@ -3182,7 +3193,15 @@ def render_simulator(ctx):
         left, right = st.columns([3, 2])
         with left:
             st.markdown("**① 발주 입력**")
-            seed = [{"품목": disp(r["품명"]), "수량": int(r["권장 발주량"] or byname[r["품명"]].moq), "발주일": base, "입고일": None}
+            def _q(r):
+                for v in (r["권장 발주량"], byname[r["품명"]].moq):
+                    try:
+                        if v and not pd.isna(v) and float(v) > 0:
+                            return int(v)
+                    except (TypeError, ValueError):
+                        pass
+                return 0
+            seed = [{"품목": disp(r["품명"]), "수량": _q(r), "발주일": base, "입고일": None}
                     for _, r in need.head(5).iterrows()]
             if not seed:
                 seed = [{"품목": disp(items[0].name), "수량": int(items[0].moq), "발주일": base, "입고일": None}]
@@ -3770,6 +3789,8 @@ def _partner_stock(ctx, its):
         over = ""
         if ev["tier"] == 4.5 and tot > 0:                # 대시보드 '과재고' 판정과 같은 기준
             over = f"🟣 과재고 ({cover:,.0f}일분)" if cover is not None else "🟣 과재고 (출고 없음)"
+        elif ev.get("policy") == "mto" and ev["tier"] == 2:
+            over = f"🟠 발주 필요 (평택 결품 {ev['deadline']:%m/%d})"
         rows.append({"상태": over, "상품군": ctx["item_group"].get(it.name, ""), "품목": disp(it.name), "평택 재고": int(it.main),
                      "VF 재고": None if it.is_milkrun else int(it.vf),
                      "다음 PO": (f"{nxt[it.name][0].strftime('%y/%m/%d' if nxt[it.name][0].year != base.year else '%m/%d')} {'확정' if nxt[it.name][1] == '확정' else '예상'} "
@@ -3780,7 +3801,7 @@ def _partner_stock(ctx, its):
     tot_main = int(df["평택 재고"].sum())
     soon = df["평택 결품 예정일"].dropna()
     soon = soon[soon <= base + timedelta(days=30)]
-    n_over = int((df["상태"] != "").sum())
+    n_over = int(df["상태"].str.contains("과재고").sum())
     st.markdown("<div class='kpi-grid'>" + "".join(
         f"<div class='kpi'><div class='l'>{l_}</div><div class='v'>{v_}</div><div class='s'>{s_}</div></div>"
         for l_, v_, s_ in [("품목 수", f"{len(df)}개", ""), ("평택 재고 합계", f"{tot_main:,}개", "평택 본창고"),
