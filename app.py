@@ -1142,7 +1142,13 @@ def evaluate(item: Item, sim: dict, base: date, adu: float, safety: float, lt: i
             need_ = (sum(q for d, q in (item.po_fixed or {}).items() if base <= d <= base + timedelta(days=MTO_ORDER_DAYS))
                      or adu * MTO_ORDER_DAYS)
             rq = max(0.0, need_ - item.main - sum(q for _, q, *_ in item.inbound))
-            return dict(tier=2, status=f"🟠 발주 필요 · 평택 결품 {fmt_md(base, so)} (D-{so})" + (" · 오늘 결품" if so == 0 else ""),
+            empty = next((i for i, m in enumerate(ms) if m <= 1e-9), None)         # 평택 재고가 0이 되는 날
+            today_po = (item.po_fixed or {}).get(base, 0.0)
+            note = ""
+            if empty is not None and empty < so:
+                note = (f" · 오늘 PO {today_po:,.0f}개로 평택 재고 소진" if empty == 0 and today_po
+                        else f" · 평택 재고 {fmt_md(base, empty)} 소진")
+            return dict(tier=2, status=f"🟠 발주 필요 · 평택 결품 {fmt_md(base, so)} (D-{so})" + (" · 오늘 결품" if so == 0 else "") + note,
                         d_pol=so, d_stock=so, safety_day=None, reason="평택 결품", gap="", dip="",
                         deadline=base + timedelta(days=so), rec_qty=round(rq), rec_date=None, policy="mto")
         if not has_demand:
@@ -3775,7 +3781,8 @@ def _partner_stock(ctx, its):
         if f.get("item") is None:
             continue
         for e in f["events"]:
-            if e["date"] > base and e["kind"] in ("확정", "예측"):
+            if (e["date"] > base and e["kind"] in ("확정", "예측")) or (e["date"] == base and e["kind"] in ("실적", "확정") and e["demand"] > 0):
+                e = dict(e, kind="확정") if e["kind"] == "실적" else e
                 cur = nxt.get(f["item"].name)
                 if cur is None or e["date"] < cur[0]:
                     nxt[f["item"].name] = (e["date"], e["kind"], e["demand"])
@@ -3798,7 +3805,8 @@ def _partner_stock(ctx, its):
             over = f"🟠 발주 필요 (평택 결품 {ev['deadline']:%m/%d})"
         rows.append({"상태": over, "상품군": ctx["item_group"].get(it.name, ""), "품목": disp(it.name), "평택 재고": int(it.main),
                      "VF 재고": None if it.is_milkrun else int(it.vf),
-                     "다음 PO": (f"{nxt[it.name][0].strftime('%y/%m/%d' if nxt[it.name][0].year != base.year else '%m/%d')} {'확정' if nxt[it.name][1] == '확정' else '예상'} "
+                     "다음 PO": (f"{nxt[it.name][0].strftime('%y/%m/%d' if nxt[it.name][0].year != base.year else '%m/%d')}"
+                                 f"{'(오늘)' if nxt[it.name][0] == base else ''} {'확정' if nxt[it.name][1] == '확정' else '예상'} "
                                  f"{'' if nxt[it.name][1] == '확정' else '약 '}{nxt[it.name][2]:,.0f}개") if it.name in nxt else "-",
                      "입고 예정": ", ".join(f"{d_:%m/%d} {q_:,.0f}" for d_, q_ in list(inb_by.items())[:4]) or "-",
                      "평택 결품 예정일": (base + timedelta(days=so)) if so is not None else None,
@@ -3824,7 +3832,8 @@ def _partner_stock(ctx, its):
         with c1:
             g_sel = st.selectbox("상품군", ["전체 상품군"] + grps, key="p_stk_group")
     view = df if g_sel == "전체 상품군" else df[df["상품군"] == g_sel]
-    view = view.sort_values("_st", kind="stable")
+    view = view.assign(_so=pd.to_datetime(view["평택 결품 예정일"]).where(view["_st"] == 0)) \
+               .sort_values(["_st", "_so"], kind="stable", na_position="last").drop(columns=["_so"])   # 발주 필요는 결품 빠른 순
     view = view.drop(columns=["_po", "_st"]).reset_index(drop=True)
     wide(st.dataframe, view, hide_index=True,
          column_config={"평택 재고": num_col("평택 재고"), "VF 재고": num_col("VF 재고"),
@@ -4241,7 +4250,8 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
     for f in fcs:
         if f["item"] is None:
             continue
-        conf = [e["date"] for e in f["events"] if e["kind"] == "확정" and e["date"] > base]
+        conf = [e["date"] for e in f["events"] if (e["kind"] == "확정" and e["date"] > base)
+                or (e["date"] == base and e["kind"] in ("실적", "확정") and e["demand"] > 0)]     # 오늘 PO 포함
         cands = [d for d in ([min(conf)] if conf else []) + ([f["next"]] if f["next"] else [])]
         if cands:
             n0 = next_po.get(f["item"].name)
