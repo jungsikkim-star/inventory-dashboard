@@ -1675,6 +1675,8 @@ def badge(ev) -> str:
         return SUPPLY_BADGE[ev["tier"]]
     if ev.get("policy") == "mto" and ev["tier"] == 4:
         return "🟢 PO 맞춤"
+    if ev.get("policy") == "mto" and ev["tier"] == 2:
+        return "🟠 발주 필요"
     if ev.get("sporadic"):
         return "⚪ 간헐 출고"
     if ev["tier"] == 4 and ev["d_pol"] is None and ev.get("rec_date") is None:
@@ -2590,13 +2592,16 @@ def render_home(ctx):
 
     st.write("")
     esc = html.escape
-    dot = {0: "#e76f51", 1: "#e76f51", 1.5: "#f4a261", 2: "#f4a261", 3: "#e9b949"}
+    dot = {0: "#e76f51", 1: "#e76f51", 1.5: "#f4a261", 2: "#f4a261", 2.5: "#f4a261", 3: "#e9b949"}
     # ── 1) 공장 발주
-    todo = inv[inv["_tier"].isin([0, 1, 2, 3])]
+    todo = inv[inv["_tier"].isin([0, 1, 2, 3])].copy()
+    # 주방용품(PO 맞춤) '발주 필요'는 7일 긴급과 따로 묶음
+    todo["_grp"] = [2.5 if (t_ == 2 and str(sd).startswith("🟠 발주 필요")) else t_ for t_, sd in zip(todo["_tier"], todo["상세"])]
     heads = {0: "결품 불가피 · 오늘 발주해도 입고 전 부족", 1: "오늘 발주 (결품 기준)", 2: "긴급 (7일 안)",
+             2.5: "발주 필요 · PO 맞춤 생산 (평택 결품 14일 안)",
              3: "준비 (결품 14일 안 · 또는 안전재고 권장일 임박)"}
     f_rows = []
-    for t_, sub in todo.groupby("_tier", sort=True):
+    for t_, sub in todo.groupby("_grp", sort=True):
         f_rows.append(f"<div class='hl-date' style='color:{dot[t_]};opacity:1'>{heads[t_]} · {len(sub)}개</div>")
         for _, r in sub.iterrows():
             d, rd = r["발주 데드라인"], r["권장 발주일"]
