@@ -3816,22 +3816,15 @@ def _partner_stock(ctx, its):
                            ("과재고", f"{n_over}개 품목", "필요한 양보다 재고가 많이 쌓인 품목")]) + "</div>",
         unsafe_allow_html=True)
     st.write("")
-    # ── 보기 옵션: 상품군 필터 + 정렬
-    c1, c2, _ = st.columns([1.3, 1.6, 2])
+    # ── 상품군 필터 · 정렬은 항상 상태순 (발주 필요 → 과재고 → 나머지, 같은 상태 안에서는 상품군 순)
     grps = list(dict.fromkeys(df["상품군"]))
-    with c1:
-        g_sel = st.selectbox("상품군", ["전체 상품군"] + grps, key="p_stk_group") if len(grps) > 1 else "전체 상품군"
-    with c2:
-        sort_opts = {"상품군 순": None,
-                     "평택 재고 많은 순": ("평택 재고", False), "평택 재고 적은 순": ("평택 재고", True),
-                     "VF 재고 많은 순": ("VF 재고", False), "VF 재고 적은 순": ("VF 재고", True),
-                     "평택 결품 빠른 순": ("평택 결품 예정일", True), "다음 PO 빠른 순": ("_po", True),
-                     "상태 (발주 필요·과재고 먼저)": ("_st", True)}
-        srt = st.selectbox("정렬", list(sort_opts), key="p_stk_sort")
+    g_sel = "전체 상품군"
+    if len(grps) > 1:
+        c1, _ = st.columns([1.3, 3.6])
+        with c1:
+            g_sel = st.selectbox("상품군", ["전체 상품군"] + grps, key="p_stk_group")
     view = df if g_sel == "전체 상품군" else df[df["상품군"] == g_sel]
-    if sort_opts[srt]:
-        col_, asc_ = sort_opts[srt]
-        view = view.sort_values(col_, ascending=asc_, na_position="last", kind="stable")
+    view = view.sort_values("_st", kind="stable")
     view = view.drop(columns=["_po", "_st"]).reset_index(drop=True)
     wide(st.dataframe, view, hide_index=True,
          column_config={"평택 재고": num_col("평택 재고"), "VF 재고": num_col("VF 재고"),
