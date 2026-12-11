@@ -1529,8 +1529,16 @@ def _fmt_value(kind, label, v):
 
 
 def _prep_table(df, ccfg):
-    """숫자·날짜 칸을 보기 좋은 글자로 바꾸고, 빈 칸(None)은 '-'로."""
+    """숫자·날짜 칸을 보기 좋은 글자로 바꾸고, 빈 칸(None)은 '-'로. 품명·품목 칸이 있으면 바로 앞에 'SKU ID' 칸."""
     df = df.copy()
+    skm = st.session_state.get("_sku") or {}
+    if skm and "SKU ID" not in df.columns:
+        cand = [c for c in df.columns if c in ("품명", "품목") and not ((ccfg or {}).get(c, 1) is None)]   # 화면에 보이는 이름 칸
+        nc = cand[0] if cand else None
+        if nc is not None:
+            vals = [skm.get(v, "") if isinstance(v, str) else "" for v in df[nc]]
+            if any(vals):
+                df.insert(list(df.columns).index(nc), "SKU ID", [v or "-" for v in vals])
     out = {}
     for col, cfg in (ccfg or {}).items():
         if isinstance(cfg, _Fmt):
@@ -4311,15 +4319,15 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
         calc[it.name] = (sim, ev)
 
     set_short_names({i.name for i in items} | {f["name"] for f in fcs})
-    # SKU ID가 있으면 화면의 품목명 앞에 붙임 (쿠팡PO 탭 품명도 연결된 품목의 SKU로)
+    # SKU ID: 표의 품명·품목 칸 바로 앞에 'SKU ID' 칸으로 따로 표시 (쿠팡PO 탭 품명도 연결된 품목의 SKU로)
     _sku = {i.name: i.sku for i in items if i.sku}
-    if _sku:
-        _sh = dict(st.session_state.get("_short") or {})
-        for n_ in set(_sh) | set(_sku) | {f["name"] for f in fcs}:
-            it_n = n_ if n_ in _sku else mapping.get(n_)
-            if it_n in _sku:
-                _sh[n_] = f"{_sku[it_n]} {_sh.get(n_, n_)}"
-        st.session_state["_short"] = _sh
+    _sku_map = {}
+    for n_ in set(_sku) | {f["name"] for f in fcs}:
+        it_n = n_ if n_ in _sku else mapping.get(n_)
+        if it_n in _sku:
+            _sku_map[n_] = _sku[it_n]
+            _sku_map[disp(n_)] = _sku[it_n]
+    st.session_state["_sku"] = _sku_map
     unit_cost = {}
     for nm_ in {r["item"] for r in pur if r["item"]}:
         rs = [r for r in pur if r["item"] == nm_]
