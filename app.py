@@ -236,6 +236,8 @@ def match_columns(headers):
         H = h.upper()
         if "품명" in h:
             idx.setdefault("name", i)
+        elif "SKU" in H:
+            idx.setdefault("sku", i)
         elif "구분" in h or "유형" in h:
             idx.setdefault("cat", i)
         elif "MOQ" in H or "납품" in h:
@@ -361,9 +363,12 @@ def parse_sheet(raw: pd.DataFrame, sheet_name: str, fallback_year: int) -> dict:
             q = to_num(raw.iat[r, ic["col"]])
             if q and q > 0:
                 inbound.append((ic["arrival"], q, ic["arr_est"], ic["group"], ic["order"], ic["col"]))
+        sku_v = raw.iat[r, cols["sku"]] if "sku" in cols else None
+        sku_n = to_num(sku_v)
         rows.append(dict(
             key=clean_txt(raw.iat[r, cols["name"]]),
             name=str(raw.iat[r, cols["name"]]).strip(),
+            sku=(str(int(sku_n)) if sku_n else clean_txt(sku_v)) if sku_v is not None and clean_txt(sku_v) else "",
             cat=str(cat_raw).strip() if clean_txt(cat_raw) else "기타",
             moq=to_num(moq_raw), moq_all=clean_txt(moq_raw) == "전량",
             vf=vf,
@@ -901,6 +906,7 @@ class Item:
     po_fixed: dict = None  # VF형: {날짜: 수량} 쿠팡PO 탭의 확정 PO + 이력 예측 PO — 그 날짜에 평택→VF 입고 (PO 날짜 = VF 입고일)
     po_conf: frozenset = frozenset()   # po_fixed 중 '확정' PO 날짜
     po_sched: dict = None  # 밀크런: {날짜: 수량} 쿠팡PO 탭의 확정 PO + 이력 예측 PO (매일 평균 대신 이 날짜에 묶어서 출고)
+    sku: str = ""          # 쿠팡 SKU ID (월 시트 'sku id' 칸, 있으면 화면 품목명 앞에 표시)
 
 
 def calc_adu(sales: dict, entered: list, base: date, window: int):
@@ -966,7 +972,7 @@ def build_items(sheets, base, win_std, win_mr, default_lt, use_hist_lt, mr_keywo
             detail.append(dict(arrival=d_arr, qty=q_in, est=est_in, group=grp, order=d_ord, ordered=ordered))
         detail.sort(key=lambda x: (x["arrival"], x["order"] or date.min))
         items.append(Item(
-            name=r["name"], cat=r["cat"], is_milkrun=is_mr,
+            name=r["name"], cat=r["cat"], is_milkrun=is_mr, sku=r.get("sku") or a.get("sku", ""),
             moq=float(r["moq"]) if r["moq"] and r["moq"] > 0 else float(DEFAULT_MOQ),
             moq_all=r["moq_all"], moq_missing=moq_missing,
             vf=0.0 if is_mr else float(r["vf"] or 0.0), main=float(r["main"]), safety=float(r["safety"]),
@@ -4304,6 +4310,15 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
         calc[it.name] = (sim, ev)
 
     set_short_names({i.name for i in items} | {f["name"] for f in fcs})
+    # SKU ID가 있으면 화면의 품목명 앞에 붙임 (쿠팡PO 탭 품명도 연결된 품목의 SKU로)
+    _sku = {i.name: i.sku for i in items if i.sku}
+    if _sku:
+        _sh = dict(st.session_state.get("_short") or {})
+        for n_ in set(_sh) | set(_sku) | {f["name"] for f in fcs}:
+            it_n = n_ if n_ in _sku else mapping.get(n_)
+            if it_n in _sku:
+                _sh[n_] = f"{_sku[it_n]} {_sh.get(n_, n_)}"
+        st.session_state["_short"] = _sh
     unit_cost = {}
     for nm_ in {r["item"] for r in pur if r["item"]}:
         rs = [r for r in pur if r["item"] == nm_]
