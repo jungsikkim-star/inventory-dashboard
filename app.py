@@ -785,7 +785,7 @@ def parse_po_unit_sheet(raw: pd.DataFrame) -> dict:
 
 MTO_ORDER_DAYS = 14          # 주방용품(PO 맞춤 생산): 평택 결품이 이 일수 안이면 '발주 필요'
 
-PARSER_VERSION = 16     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
+PARSER_VERSION = 17     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
 
 
 @st.cache_data(show_spinner="엑셀 분석 중...")
@@ -3841,9 +3841,10 @@ def _partner_stock(ctx, its):
     view = view.assign(_so=pd.to_datetime(view["평택 결품 예정일"]).where(view["_st"] == 0)) \
                .sort_values(["_st", "_so"], kind="stable", na_position="last").drop(columns=["_so"])   # 발주 필요는 결품 빠른 순
     view = view.drop(columns=["_po", "_st"]).reset_index(drop=True)
+    view["평택 결품 예정일"] = [f"{d:%Y-%m-%d}" if isinstance(d, date) else "-" for d in view["평택 결품 예정일"]]
     wide(st.dataframe, view, hide_index=True,
          column_config={"평택 재고": num_col("평택 재고"), "VF 재고": num_col("VF 재고"),
-                                "평택 결품 예정일": st.column_config.DateColumn("평택 결품 예정일", format="YYYY-MM-DD")})
+                                "평택 결품 예정일": st.column_config.TextColumn("평택 결품 예정일")})
     st.caption("다음 PO = 쿠팡에서 받은 확정 PO, 없으면 지난 PO 주기로 계산한 예상 날짜·수량 (예상은 실제와 다를 수 있어요). "
                "평택 결품 예정일 = 지금 재고와 확정된 입고·출고 일정대로 갔을 때 평택 재고가 바닥나는 날 (예상치). "
                "과재고 = 지금 재고가 다음 입고 때까지 + 한 번 발주분 기간보다 훨씬 많은 품목 (N일분 = 지금 재고로 버티는 날 수).")
