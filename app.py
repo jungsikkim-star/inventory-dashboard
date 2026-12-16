@@ -1750,11 +1750,11 @@ def show_progress(value: float, target: float, label: str):
         st.caption(txt)
 
 
-def pct_col(label, mx=150):
+def pct_col(label, mx=150, fmt="%.0f%%"):
     try:
-        return st.column_config.ProgressColumn(label, min_value=0, max_value=mx, format="%.0f%%")
+        return st.column_config.ProgressColumn(label, min_value=0, max_value=mx, format=fmt)
     except Exception:
-        return st.column_config.NumberColumn(label, format="%.0f%%")
+        return st.column_config.NumberColumn(label, format=fmt)
 
 
 def date_col(label):
@@ -2801,13 +2801,13 @@ def render_purchase_tab(ctx):
                    + "매출원가 = 판매 수량 × 그 품목의 평균 매입단가(지금까지 매입 기준 가중평균).")
 
     def sales_rows(fs, month):
-        """month 매출(공급가)과 매출원가. 원가를 모르는 품목 매출은 따로."""
+        """month 매출(공급가)과 매출원가. 원가를 모르는 품목 매출은 따로. 예측 PO는 빼고 실적+확정만."""
         rev = cogs = unknown = qty = 0.0
         for f in fs:
             it_name = f["item"].name if f["item"] is not None else None
             c = ucost.get(it_name)
             for e in f["events"]:
-                if mkey(e["date"]) != month:
+                if mkey(e["date"]) != month or e["kind"] == "예측":
                     continue
                 v = ev_rev(e, vat)
                 rev += v
@@ -2833,7 +2833,7 @@ def render_purchase_tab(ctx):
     known = rev - unknown
     gp = known - cogs
     sv = stock_val(items)
-    tag = " (예상 포함)" if sel == cur else ""
+    tag = " (실적+확정)" if sel == cur else ""
     kpis = [
         (f"{sel[1]}월 매입액", won_s(buy) if buy else "0", f"{len(p_m)}건" + (f" · {sum(r['qty'] for r in p_m):,.0f}개 입고" if any(r['qty'] for r in p_m) else ""), ""),
         (f"{sel[1]}월 매출액{tag}", won_s(rev) if rev else "0",
@@ -2863,7 +2863,21 @@ def render_purchase_tab(ctx):
     wide(st.plotly_chart, style_fig(fig, height=340))
 
     # ── 상품군별
-    sec(f"📦 상품군별 {sel[1]}월 매입 · 매출 · 마진")
+    prev = add_months(sel[0], sel[1], -1)
+    sec(f"📦 상품군별 {sel[1]}월 매입 · 매출 · 마진",
+        f"매출액 = 실적 + 확정 PO (예측 제외) · 전월 = {prev[1]}월 같은 기준 · 전월비 = 마진율 차이 (%p)")
+    p_prev = [r for r in pur if mkey(r["date"]) == prev]
+
+    def _mr(fs_, m_):
+        rv_, cg_, un_, _ = sales_rows(fs_, m_)
+        kn_ = rv_ - un_
+        return ((kn_ - cg_) / kn_ * 100) if kn_ else None, kn_, cg_
+
+    def _dp(a_, b_):
+        if a_ is None or b_ is None:
+            return "-"
+        d_ = round(a_ - b_, 1)
+        return "0.0%p" if d_ == 0 else f"{d_:+.1f}%p"
     rows = []
     for g in gsort({r["group"] for r in pur} | {f["group"] for f in fcs}):
         fs = [f for f in fcs if f["group"] == g]
@@ -2873,26 +2887,35 @@ def render_purchase_tab(ctx):
         its = [i for i in items if item_grp.get(i.name) == g]
         if not (rv or pg or stock_val(its)):
             continue
+        mr_ = ((kn - cg) / kn * 100) if kn else None
+        pmr, pkn, pcg = _mr(fs, prev)
         rows.append({"상품군": g, "매입수량": sum(r["qty"] for r in pg) or None, "매입액": sum(r["amount"] for r in pg),
                      "매출액": rv, "매출원가": cg if kn else None, "매출총이익": (kn - cg) if kn else None,
-                     "마진율": round((kn - cg) / kn * 100) if kn else None, "원가 미확인 매출": un or None,
-                     "평택 재고 금액": stock_val(its) or None, "_kn": kn})
+                     "마진율": round(mr_, 1) if mr_ is not None else None,
+                     "전월 마진율": round(pmr, 1) if pmr is not None else None, "전월비": _dp(mr_, pmr),
+                     "원가 미확인 매출": un or None,
+                     "평택 재고 금액": stock_val(its) or None, "_kn": kn, "_pkn": pkn, "_pcg": pcg})
     if rows:
         def _sum(k):
             v = sum(r_[k] or 0 for r_ in rows)
             return v or None
         tk, tc = _sum("_kn") or 0, _sum("매출원가") or 0
+        ptk, ptc = _sum("_pkn") or 0, _sum("_pcg") or 0
+        tmr = ((tk - tc) / tk * 100) if tk else None
+        tpm = ((ptk - ptc) / ptk * 100) if ptk else None
         rows.append({"상품군": "합계", "매입수량": None,       # 상품군마다 단위(BOX·개)가 달라 수량은 합산 안 함
                      "매입액": _sum("매입액") or 0, "매출액": _sum("매출액") or 0,
                      "매출원가": tc or None, "매출총이익": (tk - tc) if tk else None,
-                     "마진율": round((tk - tc) / tk * 100) if tk else None,
+                     "마진율": round(tmr, 1) if tmr is not None else None,
+                     "전월 마진율": round(tpm, 1) if tpm is not None else None, "전월비": _dp(tmr, tpm),
                      "원가 미확인 매출": _sum("원가 미확인 매출"), "평택 재고 금액": _sum("평택 재고 금액"), "_kn": tk})
         for r_ in rows:
-            r_.pop("_kn")
+            for k_ in ("_kn", "_pkn", "_pcg"):
+                r_.pop(k_, None)
         wide(st.dataframe, pd.DataFrame(rows), hide_index=True, total_row=True,
              column_config={**{c_: num_col(c_) for c_ in ("매입수량", "매입액", "매출액", "매출원가", "매출총이익",
                                                           "원가 미확인 매출", "평택 재고 금액")},
-                            "마진율": pct_col("마진율", 100)})
+                            "마진율": pct_col("마진율", 100, "%.1f%%"), "전월 마진율": pct_col("전월 마진율", 100, "%.1f%%")})
 
     # ── 품목별
     st.write("")
