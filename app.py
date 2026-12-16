@@ -783,6 +783,55 @@ def parse_po_unit_sheet(raw: pd.DataFrame) -> dict:
     return out
 
 
+
+def fifo_costing(fcs, pur, items):
+    """선입선출 원가. 품목별로 평택입고(매입) 건을 입고일 순으로 쌓고, 쿠팡 PO(실적·확정) 출고가 오래된 것부터 꺼내 쓴다.
+    → ({id(PO이벤트): 개당 원가}, {품목: 평택 재고 금액(남은 최근 입고분부터)})
+    - 매입 기록보다 앞선 출고(기록 시작 전 기초재고)는 첫 매입단가로 보고 쌓인 물량을 쓰지 않음
+    - 그 날까지 들어온 물량이 모자라면 부족분은 가장 최근 매입단가로 계산"""
+    lots = {}
+    for r in sorted((r for r in pur if r.get("item") and r["qty"] > 0), key=lambda r: r["date"]):
+        lots.setdefault(r["item"], []).append([r["date"], float(r["qty"]), r["amount"] / r["qty"]])
+    ev_cost, by_item = {}, {}
+    for f in fcs:
+        if f.get("item") is not None and f["item"].name in lots and not f.get("manual"):
+            by_item.setdefault(f["item"].name, []).extend(e for e in f["events"] if e["kind"] != "예측" and e["deliv"] > 0)
+    for nm, evs in by_item.items():
+        L = [list(x) for x in lots[nm]]
+        p = 0
+        for e in sorted(evs, key=lambda e: e["date"]):
+            need, acc = float(e["deliv"]), 0.0
+            if e["date"] < L[0][0]:                      # 매입 기록 시작 전 출고 = 기초재고
+                ev_cost[id(e)] = L[0][2]
+                continue
+            while need > 1e-9 and p < len(L) and L[p][0] <= e["date"]:
+                t = min(need, L[p][1])
+                acc += t * L[p][2]
+                L[p][1] -= t
+                need -= t
+                if L[p][1] <= 1e-9:
+                    p += 1
+            if need > 1e-9:                              # 들어온 물량보다 더 나감 → 직전 매입단가로
+                avail = [x for x in L if x[0] <= e["date"]]
+                acc += need * (avail[-1][2] if avail else L[0][2])
+            ev_cost[id(e)] = acc / e["deliv"]
+    stock_val = {}
+    for it in items:                                     # 평택 재고 = 가장 최근 입고분부터 남아 있다고 봄
+        if it.name not in lots or it.main <= 0:
+            continue
+        left, v = float(it.main), 0.0
+        for d, q, u in reversed(lots[it.name]):
+            t = min(left, q)
+            v += t * u
+            left -= t
+            if left <= 1e-9:
+                break
+        if left > 1e-9:
+            v += left * lots[it.name][0][2]
+        stock_val[it.name] = v
+    return ev_cost, stock_val
+
+
 MTO_ORDER_DAYS = 14          # 주방용품(PO 맞춤 생산): 평택 결품이 이 일수 안이면 '발주 필요'
 
 PARSER_VERSION = 17     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
@@ -2784,6 +2833,7 @@ def gsort_brands(bs) -> list:
 def render_purchase_tab(ctx):
     base, fcs, items, pur, ucost = ctx["base"], ctx["fcs"], ctx["items"], ctx["purchases"], ctx["unit_cost"]
     vat = ctx["vat_incl"]
+    fcost, fstock = fifo_costing(fcs, pur, items)        # 선입선출 원가·재고금액
     if not pur:
         st.info("엑셀에 '매입' 시트가 없어요. 공장에서 평택으로 들어온 내역을 [입고일 | 품명 | 수량 | 매입단가 또는 매입금액]으로 "
                 "'매입' 시트에 적어 올리면, 여기서 매출과 비교해요. 템플릿은 '🛠️ 데이터 설정' 탭에 있어요.")
@@ -2798,7 +2848,7 @@ def render_purchase_tab(ctx):
         ex_ = ", ".join(sorted(TAX_EXEMPT_GROUPS))
         st.caption(("사이드바 **VAT 포함** 기준 · 엑셀에 적힌 금액 그대로예요. " if vat else
                     f"사이드바 **VAT 제외** 기준 · 매출·매입 모두 ÷1.1 (비과세 {ex_}은 그대로). ")
-                   + "매출원가 = 판매 수량 × 그 품목의 평균 매입단가(지금까지 매입 기준 가중평균).")
+                   + "매출원가 = 선입선출 (먼저 들어온 매입분부터 팔린 걸로 계산) · 평택 재고 금액 = 남은 최근 입고분 기준.")
 
     def sales_rows(fs, month):
         """month 매출(공급가)과 매출원가. 원가를 모르는 품목 매출은 따로. 예측 PO는 빼고 실적+확정만."""
@@ -2817,13 +2867,13 @@ def render_purchase_tab(ctx):
                     else:
                         unknown += v
                 elif c is not None:
-                    cogs += e["deliv"] * c
+                    cogs += e["deliv"] * fcost.get(id(e), c)
                     qty += e["deliv"]
                 else:
                     unknown += v
         return rev, cogs, unknown, qty
 
-    stock_val = lambda its: sum(i.main * ucost[i.name] for i in its if i.name in ucost)      # 평택 재고만
+    stock_val = lambda its: sum(fstock.get(i.name, 0.0) for i in its)      # 평택 재고만 · 선입선출(최근 입고분부터 남음)
     item_grp = ctx["item_group"]
 
     # ── KPI
@@ -2841,7 +2891,7 @@ def render_purchase_tab(ctx):
         ("매출총이익 (원가 아는 품목)", won_s(gp) if known else "-",
          f"마진율 {gp / known:.0%} · 원가 미확인 매출 {won_s(unknown)}" if known else "매입 단가가 있는 품목의 매출이 없어요",
          "good" if known and gp > 0 else ("bad" if known else "")),
-        ("평택 재고 금액", won_s(sv) if sv else "-", "평택 재고 × 평균 매입단가 · 돈이 묶여 있는 규모", ""),
+        ("평택 재고 금액", won_s(sv) if sv else "-", "선입선출 · 남은 최근 입고분 단가 기준 · 돈이 묶여 있는 규모", ""),
     ]
     st.markdown("<div class='kpi-grid'>" + "".join(
         f"<div class='kpi'><div class='l'>{l_}</div><div class='v'>{v_}</div><div class='s {c_}'>{s_}</div></div>"
