@@ -987,20 +987,37 @@ def data_sheets(sheets) -> list:
     return sorted(ok, key=lambda s: (s["year"], s["month"]))
 
 
+def stock_sheet(sheets, base):
+    """재고·입고 스케줄을 읽을 시트 = 기준일까지 VF 출고가 마지막으로 입력된 달의 시트.
+    재고는 '전날 마감'이라 1/1에 12/31 출고까지 넣었다면 12월 시트, 1월 출고를 넣기 시작하면 1월 시트를 읽음.
+    미리 만들어 둔 다음 달 시트의 재고는 쓰지 않음."""
+    ok = data_sheets(sheets)
+    if not ok:
+        return None
+    days = [d for s in ok for r in s["rows"] if not any(k in r["cat"] for k in ("밀크런", "글로브")) for d, q in r["sales"].items() if d <= base and q > 0]
+    ref = max(days) if days else base
+    cand = [s for s in ok if (s["year"], s["month"]) <= (ref.year, ref.month)]
+    return cand[-1] if cand else ok[0]
+
+
 def build_items(sheets, base, win_std, win_mr, default_lt, use_hist_lt, mr_keyword, include_stale, use_plan=True):
     sheets = data_sheets(sheets)
-    latest = sheets[-1]["name"]
+    cur = stock_sheet(sheets, base)
+    latest = cur["name"]
     entered = sorted({d for s in sheets for d in s["entered"]})
     lt_est = estimate_lead_times(sheets)
     acc = {}
-    for sh in sheets:                                   # 나중 월 시트가 재고/MOQ/입고 스케줄을 덮어씀
+    for sh in sheets:                                   # 재고/MOQ/입고 스케줄은 해당 월 시트까지만, 출고(미래 계획 포함)는 모든 시트에서
         for r in sh["rows"]:
             a = acc.setdefault(r["key"], dict(sales={}, groups=set()))
             a["sales"].update(r["sales"])
             a["groups"] |= {g for (_, _, _, g, _, _) in r["inbound"]}
-            a["row"], a["sheet"] = r, sh["name"]
+            if (sh["year"], sh["month"]) <= (cur["year"], cur["month"]):
+                a["row"], a["sheet"] = r, sh["name"]
     items = []
     for a in acc.values():
+        if "row" not in a:                              # 다음 달 시트에만 있는 품목
+            continue
         r, in_latest = a["row"], a["sheet"] == latest
         if not in_latest and not include_stale:
             continue
@@ -4120,15 +4137,15 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
     if not sheets:
         st.error("품목 행을 찾지 못했습니다. 헤더에 '품명' 컬럼이 있는지 확인해 주세요.")
         return
-    _lat = data_sheets(sheets)[-1]["name"] if data_sheets(sheets) else None       # 재고 컬럼은 최신 월 시트만 중요
-    bad = [f"{s['name']}: {', '.join(s['missing'])}" for s in sheets if s["missing"] and s["name"] == _lat]
-    if bad:
-        st.warning("일부 컬럼을 인식하지 못했습니다 (해당 값은 0으로 처리) → " + " / ".join(bad))
     snaps = [s["snapshot"] for s in sheets if s["snapshot"]]
     snapshot = max(snaps) if snaps else None
 
     base = st.sidebar.date_input("재고 기준일", snapshot or today_kst(), key=f"base_{sig}",
                                  help="재고 수량이 입력된 날짜. 기본값은 엑셀 헤더의 기준일(=TODAY() 저장값).")
+    _lat = (stock_sheet(sheets, base) or {}).get("name")                          # 재고 컬럼은 해당 월 시트만 중요
+    bad = [f"{s['name']}: {', '.join(s['missing'])}" for s in sheets if s["missing"] and s["name"] == _lat]
+    if bad:
+        st.warning("일부 컬럼을 인식하지 못했습니다 (해당 값은 0으로 처리) → " + " / ".join(bad))
     st.sidebar.markdown("### 💰 매출 보기")
     with st.sidebar:
         vat_incl = toggle("VAT 포함", True, key="vat", help="PO 탭 단가가 VAT 포함 기준입니다. 끄면 ÷1.1 공급가.")
@@ -4176,7 +4193,7 @@ def _dashboard(raw_bytes: bytes, fname: str, render: bool = True):
          "🏭 발주 시뮬레이터", "🛠️ 데이터 설정"])
 
     # ── 데이터 설정 ①: 입고 일정 보정 (품목 계산 전에 반영)
-    latest_sheet = data_sheets(sheets)[-1]
+    latest_sheet = stock_sheet(sheets, base)
     overrides = {}
     with t_data:
         sec("🗓️ 입고 일정 보정", "엑셀에 '11월초'처럼 대략 적힌 날짜를 실제 날짜로 바꾸면 확정 날짜로 계산합니다. "
