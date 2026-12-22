@@ -832,6 +832,7 @@ def fifo_costing(fcs, pur, items):
     return ev_cost, stock_val
 
 
+PORT_WAIT_MAX_DAYS = 45      # 입항일이 지난 입고 칸을 '평택 입고 대기'로 볼 최대 일수 (이보다 오래되면 이미 입고된 걸로 봄)
 MTO_ORDER_DAYS = 14          # 주방용품(PO 맞춤 생산): 평택 결품이 이 일수 안이면 '발주 필요'
 
 PARSER_VERSION = 17     # 파싱 결과 구조를 바꿀 때마다 올리면 Streamlit이 예전 캐시를 버리고 다시 파싱함
@@ -1016,7 +1017,11 @@ def build_items(sheets, base, win_std, win_mr, default_lt, use_hist_lt, mr_keywo
         detail = []
         for (d_arr, q_in, est_in, grp, d_ord, _col) in r["inbound"]:
             if d_arr < base:
-                continue                                    # 이미 입고된 건은 현재 재고에 포함돼 있음
+                # 입항일이 지났는데 월 시트에 아직 남아 있는 건 = 항구에서 프리타임 대기 중 (평택 재고엔 아직 없음)
+                # → 오늘 평택에 들어오는 걸로 봄. 너무 오래된 칸(45일 넘게 지남)은 이미 입고된 걸로 보고 제외
+                if (base - d_arr).days > PORT_WAIT_MAX_DAYS:
+                    continue
+                d_arr, grp = base, f"{grp} · 입항 {d_arr:%m/%d} 완료, 평택 입고 대기"
             ordered = d_ord is None or d_ord <= base        # 발주일이 기준일 이전이거나 당일이면 발주 완료 (미기재는 완료로 간주)
             detail.append(dict(arrival=d_arr, qty=q_in, est=est_in, group=grp, order=d_ord, ordered=ordered))
         detail.sort(key=lambda x: (x["arrival"], x["order"] or date.min))
@@ -3573,6 +3578,10 @@ def build_notes(ctx):
     base, items, sheets, wb = ctx["base"], ctx["items"], ctx["sheets"], ctx["wb"]
     po_recs, po_names, mapping = ctx["po_recs"], ctx["po_names"], ctx["mapping"]
     notes = []
+    _pw = [f"{disp(it.name)} {x['qty']:,.0f}" for it in ctx["items"] for x in it.inbound_detail if "평택 입고 대기" in str(x.get("group"))]
+    if _pw:
+        notes.append(f"🚢 입항일이 지났지만 월 시트에 남아 있는 입고 = 항구 대기 중으로 보고 오늘 평택 입고로 계산 ({PORT_WAIT_MAX_DAYS}일 넘게 지난 칸은 제외): "
+                     + ", ".join(_pw) + " · 평택에 실제로 들어오면 월 시트에서 그 입고 칸을 지워 주세요.")
     if wb.get("ignored"):
         notes.append("읽지 않고 넘어간 시트: " + ", ".join(wb["ignored"]))
     for p in wb.get("imports", []):
